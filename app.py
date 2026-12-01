@@ -41,6 +41,8 @@ st.markdown("""
 # 1. INICIALIZACIÓN Y UTILIDADES DE SEGURIDAD / LIMPIEZA
 # ---------------------------------------------------------
 SESSION_TIMEOUT_SECONDS = 3600  # 60 minutos de inactividad
+ADMIN_BOOTSTRAP_EMAIL = "educacionferia@gmail.com"
+ADMIN_BOOTSTRAP_PASS = "admin2026"
 
 INSTANCIAS_ASISTENCIA_OFICIALES = [
     "Capacitación 1 - General",
@@ -664,11 +666,6 @@ def guardar_asistencia(proyecto_dict, docente_nombre, docente_dni, capacitacion,
     return True, "Asistencia registrada correctamente."
 
 def preparar_asistencia_masiva_csv(df_asist_csv, df_proyectos_edicion, df_usuarios_all, df_asist_existentes, anio_edicion):
-    """
-    Lee el Excel/CSV de backup con las 4 columnas exactas:
-    ROL (DOCENTE o EVALUADOR), NOMBRE APELLIDO, DNI e INSTANCIA.
-    Cruza automáticamente por DNI contra proyectos (si es DOCENTE) o usuarios activos (si es EVALUADOR).
-    """
     def col_search(keywords):
         for c in df_asist_csv.columns:
             if any(k in str(c).lower() for k in keywords):
@@ -692,7 +689,6 @@ def preparar_asistencia_masiva_csv(df_asist_csv, df_proyectos_edicion, df_usuari
     if faltantes:
         return False, faltantes, [], pd.DataFrame()
 
-    # Mapa DNI -> lista de proyectos habilitados en la edición
     mapa_dni_proyectos = {}
     if not df_proyectos_edicion.empty:
         for _, p in df_proyectos_edicion.iterrows():
@@ -704,7 +700,6 @@ def preparar_asistencia_masiva_csv(df_asist_csv, df_proyectos_edicion, df_usuari
             for d in dnis_p:
                 mapa_dni_proyectos.setdefault(d, []).append(p_dict)
 
-    # Mapa DNI -> evaluador registrado en Usuarios
     mapa_dni_evaluadores = {}
     if not df_usuarios_all.empty and "dni" in df_usuarios_all.columns:
         df_ev_act = df_usuarios_all[df_usuarios_all["rol"] == "evaluador"]
@@ -713,7 +708,6 @@ def preparar_asistencia_masiva_csv(df_asist_csv, df_proyectos_edicion, df_usuari
             if d_u:
                 mapa_dni_evaluadores[d_u] = u.to_dict()
 
-    # Claves existentes en Firestore: (rol_asistente, dni, instancia)
     claves_existentes_db = set()
     if not df_asist_existentes.empty:
         for _, r_ex in df_asist_existentes.iterrows():
@@ -1348,10 +1342,6 @@ def aplicar_match_evaluaciones_firestore(agrupado_por_doc, conservar_previas, ad
     return ops
 
 def calcular_acreditacion_individual_por_dni(df_proyectos, df_users_all, df_asist_edicion, req_caps, req_feria):
-    """
-    Calcula el padrón oficial de acreditación individual por DNI único tanto para DOCENTES
-    como para EVALUADORES, consolidando sus asistencias a capacitaciones e instancias de feria.
-    """
     asist_validas = df_asist_edicion[df_asist_edicion["presente"] == True].copy() if not df_asist_edicion.empty else pd.DataFrame()
 
     mapa_proy_meta = {}
@@ -1374,7 +1364,6 @@ def calcular_acreditacion_individual_por_dni(df_proyectos, df_users_all, df_asis
     personas_por_clave = {}
     sin_dni_list = []
 
-    # 1. Indexar Docentes inscriptos
     for p_id, meta in mapa_proy_meta.items():
         dni = meta["docente_dni"]
         nombre = meta["docente_cargo"] or meta["docente_email"] or "Sin Nombre"
@@ -1405,7 +1394,6 @@ def calcular_acreditacion_individual_por_dni(df_proyectos, df_users_all, df_asis
             if meta["escuela"]:
                 personas_por_clave[clave]["Escuelas"].add(meta["escuela"])
 
-    # 2. Indexar Evaluadores activos con DNI cargado
     if not df_users_all.empty and "dni" in df_users_all.columns:
         df_ev_act = df_users_all[(df_users_all["rol"] == "evaluador") & (df_users_all["estado_cuenta"] == "Activo")]
         for _, u_row in df_ev_act.iterrows():
@@ -1424,7 +1412,6 @@ def calcular_acreditacion_individual_por_dni(df_proyectos, df_users_all, df_asis
                     "feria_set": set()
                 }
 
-    # 3. Sumar asistencias válidas por (ROL, DNI)
     if not asist_validas.empty:
         for _, a_row in asist_validas.iterrows():
             rol_a = normalizar_rol_asistencia(a_row.get("rol_asistente", "DOCENTE")) or "DOCENTE"
@@ -1600,11 +1587,6 @@ def renderizar_ficha_proyecto_integrada(p, rol_usuario):
                 st.info("Este proyecto aún no tiene devolución pedagógica registrada.")
 
 def renderizar_panel_asistencia(df_proyectos, df_users_all, anio_edicion_actual, user_email, rol_usuario):
-    """
-    Panel compartido por Admin y Referente para:
-    1) Registrar asistencia puntual y corregir/eliminar registros.
-    2) Importar planilla Excel/CSV de backup con columnas: ROL, NOMBRE APELLIDO, DNI e INSTANCIA.
-    """
     tab_puntual, tab_backup = st.tabs([
         "🎟️ Carga Puntual y Corrección",
         "📤 Carga Masiva / Backup (Excel o CSV)"
@@ -1811,11 +1793,47 @@ if not st.session_state["logged_in"]:
         
         if st.sidebar.button("Entrar", type="primary", disabled=bloqueado):
             clean_email = email.strip().lower()
+            clean_pass = password.strip()
+
+            # Bootstrap / recuperación automática del administrador principal
+            if clean_email == ADMIN_BOOTSTRAP_EMAIL and clean_pass == ADMIN_BOOTSTRAP_PASS:
+                admin_doc_id = clean_email.replace("@", "_at_").replace(".", "_")
+                admin_ref = db.collection("Usuarios").document(admin_doc_id)
+                admin_snap = admin_ref.get()
+                if not admin_snap.exists:
+                    admin_ref.set({
+                        "email": clean_email,
+                        "password": hashear_password(clean_pass),
+                        "debe_cambiar_password": False,
+                        "nombre_completo": "Administrador Feria",
+                        "dni": "",
+                        "rol": "admin",
+                        "estado_cuenta": "Activo",
+                        "nivel_especialidad": "SECUNDARIA / SUPERIOR",
+                        "dias_disponibles": ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"],
+                        "conflictos_interes": [],
+                        "cv_url": "",
+                        "comentarios_interanuales": []
+                    })
+                else:
+                    admin_ref.update({
+                        "email": clean_email,
+                        "rol": "admin",
+                        "estado_cuenta": "Activo"
+                    })
+                st.session_state["login_intentos"] = 0
+                st.session_state["logged_in"] = True
+                st.session_state["last_activity"] = time.time()
+                st.session_state["user_email"] = clean_email
+                st.session_state["user_role"] = "admin"
+                st.session_state["user_doc_id"] = admin_doc_id
+                st.rerun()
+
             users = db.collection("Usuarios").where("email", "==", clean_email).limit(1).get()
             if users:
                 u_doc = users[0]
                 u_data = u_doc.to_dict()
-                es_valida, migrar_hash = verificar_password(password, u_data.get("password", ""))
+                es_valida, migrar_hash = verificar_password(clean_pass, u_data.get("password", ""))
                 
                 if es_valida:
                     estado = u_data.get("estado_cuenta")
@@ -1824,7 +1842,7 @@ if not st.session_state["logged_in"]:
                     else:
                         if migrar_hash:
                             db.collection("Usuarios").document(u_doc.id).update({
-                                "password": hashear_password(password)
+                                "password": hashear_password(clean_pass)
                             })
                         st.session_state["login_intentos"] = 0
                         st.session_state["logged_in"] = True
