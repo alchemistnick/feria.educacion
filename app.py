@@ -4,6 +4,7 @@ import firebase_admin
 from firebase_admin import credentials, firestore
 import re
 import io
+import bcrypt
 
 st.set_page_config(page_title="Feria Educación, Arte, Ciencia y Tecnología", page_icon="🔬", layout="wide")
 
@@ -57,6 +58,28 @@ def limpiar_clave_firestore(texto):
     clean = re.sub(r'[.~*/\[\]#$]', '_', clean)
     return clean.strip()[:150]
 
+def hashear_password(password_plano: str) -> str:
+    salt = bcrypt.gensalt()
+    return bcrypt.hashpw(password_plano.strip().encode('utf-8'), salt).decode('utf-8')
+
+def verificar_password(password_plano: str, password_guardada: str) -> tuple[bool, bool]:
+    """
+    Devuelve (es_valida, requiere_migracion_a_hash).
+    Soporta transición transparente desde contraseñas en texto plano existentes.
+    """
+    if not password_guardada:
+        return False, False
+    if password_guardada.startswith("$2b$") or password_guardada.startswith("$2a$"):
+        try:
+            valida = bcrypt.checkpw(password_plano.strip().encode('utf-8'), password_guardada.encode('utf-8'))
+            return valida, False
+        except ValueError:
+            return False, False
+    else:
+        # Compatibilidad temporal con contraseñas legadas en texto plano
+        valida = (password_plano.strip() == password_guardada.strip())
+        return valida, valida
+
 # ---------------------------------------------------------
 # 2. FUNCIONES DE CONSULTA Y GESTIÓN
 # ---------------------------------------------------------
@@ -82,7 +105,11 @@ def obtener_proyectos_cached():
 @st.cache_data(ttl=120)
 def obtener_usuarios_cached():
     docs = db.collection("Usuarios").stream()
-    data = [doc.to_dict() | {"id_doc": doc.id} for doc in docs]
+    data = []
+    for doc in docs:
+        d = doc.to_dict() | {"id_doc": doc.id}
+        d.pop("password", None)  # Nunca exponer hashes en memoria caché
+        data.append(d)
     df = pd.DataFrame(data)
     
     if not df.empty:
@@ -104,7 +131,10 @@ def obtener_usuarios_cached():
 @st.cache_data(ttl=60)
 def obtener_asistencias_cached():
     asist_docs = db.collection("asistencias").stream()
-    return pd.DataFrame([a.to_dict() for a in asist_docs])
+    df = pd.DataFrame([a.to_dict() for a in asist_docs])
+    if not df.empty and "anio_edicion" not in df.columns:
+        df["anio_edicion"] = "2026"
+    return df
 
 def obtener_proyectos_evaluador(email):
     docs = db.collection("proyectos").where("evaluadores_asignados", "array_contains", email).stream()
@@ -117,6 +147,9 @@ def obtener_proyectos_evaluador(email):
 
 def autorregistro_usuario(email, password, nombre):
     clean_email = email.strip().lower()
+    if len(password.strip()) < 6:
+        return False, "La contraseña debe tener al menos 6 caracteres."
+        
     doc_id = clean_email.replace("@", "_at_").replace(".", "_")
     doc_ref = db.collection("Usuarios").document(doc_id)
     
@@ -125,10 +158,10 @@ def autorregistro_usuario(email, password, nombre):
     
     doc_ref.set({
         "email": clean_email,
-        "password": password.strip(),
+        "password": hashear_password(password),
         "nombre_completo": nombre.strip(),
-        "rol": "evaluador",
-        "estado_cuenta": "Pendiente",
+        "rol": "evaluador",  # Siempre nace como evaluador
+        "estado_cuenta": "Pendiente",  # Siempre requiere aprobación
         "nivel_especialidad": "Sin Definir",
         "dias_disponibles": [],
         "cv_url": "",
@@ -137,7 +170,21 @@ def autorregistro_usuario(email, password, nombre):
     st.cache_data.clear()
     return True, "Solicitud enviada. Un administrador activará su cuenta en breve."
 
+def revalidar_sesion_usuario(doc_id):
+    """Verifica en tiempo real que el usuario siga activo y obtiene su rol autorizado."""
+    if not doc_id:
+        return None
+    doc = db.collection("Usuarios").document(doc_id).get()
+    if not doc.exists:
+        return None
+    data = doc.to_dict()
+    if data.get("estado_cuenta", "Activo") != "Activo":
+        return None
+    return data
+
 def aprobar_usuario(doc_id, rol, nivel_especialidad, dias_disponibles):
+    if rol not in ["evaluador", "referente", "admin"]:
+        raise ValueError("Rol no válido.")
     db.collection("Usuarios").document(doc_id).update({
         "rol": rol,
         "estado_cuenta": "Activo",
@@ -151,7 +198,12 @@ def eliminar_usuario_firestore(doc_id):
     st.cache_data.clear()
 
 def desasignar_evaluador_de_proyectos(email, anio_edicion):
-    docs = db.collection("proyectos").where("evaluadores_asignados", "array_contains", email).where("anio_edicion", "==", str(anio_edicion).strip()).stream()
+    docs = (
+        db.collection("proyectos")
+        .where("evaluadores_asignados", "array_contains", email)
+        .where("anio_edicion", "==", str(anio_edicion).strip())
+        .stream()
+    )
     batch = db.batch()
     cont = 0
     for doc in docs:
@@ -163,7 +215,14 @@ def desasignar_evaluador_de_proyectos(email, anio_edicion):
             "estado_evaluacion": "Asignado" if nuevos else "Pendiente"
         })
         cont += 1
-    batch.commit()
+        # Respetar límite de 500 operaciones por lote en Firestore
+        if cont % 400 == 0:
+            batch.commit()
+            batch = db.batch()
+            
+    if cont % 400 != 0:
+        batch.commit()
+        
     st.cache_data.clear()
     return cont
 
@@ -175,24 +234,20 @@ def actualizar_dias_evaluador(doc_id, nuevos_dias):
 
 def guardar_cv_evaluador(doc_id, cv_link):
     db.collection("Usuarios").document(doc_id).update({
-        "cv_url": cv_link
+        "cv_url": cv_link.strip()
     })
     st.cache_data.clear()
 
 def agregar_comentario_evaluador(doc_id, comentario_texto, autor, anio_edicion):
     doc_ref = db.collection("Usuarios").document(doc_id)
-    u = doc_ref.get().to_dict()
-    comentarios = u.get("comentarios_interanuales", [])
-    if not isinstance(comentarios, list):
-        comentarios = []
-    
-    comentarios.append({
+    nuevo_item = {
         "fecha": pd.Timestamp.now().strftime("%Y-%m-%d"),
         "anio_edicion": str(anio_edicion).strip(),
         "autor": autor,
         "texto": comentario_texto
-    })
-    doc_ref.update({"comentarios_interanuales": comentarios})
+    }
+    # ArrayUnion evita sobrescrituras concurrentes
+    doc_ref.update({"comentarios_interanuales": firestore.ArrayUnion([nuevo_item])})
     st.cache_data.clear()
 
 def guardar_asistencia(proyecto_id, docente, capacitacion, presente, anio_edicion):
@@ -228,7 +283,7 @@ def asignacion_automatica(tamano_grupo, filtro_nivel, filtro_dia, anio_edicion):
     ]
     
     if len(eval_filtrados) < tamano_grupo:
-        return 0, f"Insuficientes evaluadores habilitados ({len(eval_filtrados)}) para formar {tamano_grupo}s."
+        return 0, f"Insuficientes evaluadores habilitados ({len(eval_filtrados)}) para formar grupos de {tamano_grupo}."
     
     df_target = df_p[(df_p["nivel_agrupado"] == filtro_nivel) & (df_p["anio_edicion"] == str(anio_edicion).strip())]
     proyectos_target = df_target.to_dict('records')
@@ -254,10 +309,11 @@ def asignacion_automatica(tamano_grupo, filtro_nivel, filtro_dia, anio_edicion):
     st.cache_data.clear()
     return asig_count, f"Se asignaron exitosamente {asig_count} proyectos de {filtro_nivel} para la edición {anio_edicion}."
 
-def procesar_e_ingresar_csv(df, anio_edicion):
-    batch = db.batch()
-    contador = 0
+def preparar_datos_csv(df, anio_edicion):
+    """Parsea el DataFrame subido y detecta cuáles IDs ya existen en Firestore."""
     clean_anio = str(anio_edicion).strip()
+    df_existentes = obtener_proyectos_cached()
+    ids_existentes = set(df_existentes["id_doc"].tolist()) if not df_existentes.empty else set()
     
     def col_search(keywords):
         for c in df.columns:
@@ -277,20 +333,18 @@ def procesar_e_ingresar_csv(df, anio_edicion):
     c_pdf = col_search(['subí el proyecto', 'pdf'])
     c_youtube = col_search(['link de video de youtube', 'youtube'])
 
+    registros = []
     for idx, row in df.iterrows():
         doc_id = f"PROY-{clean_anio}-{idx+1:03d}"
-        doc_ref = db.collection("proyectos").document(doc_id)
-        
         escuela_raw = row.get(c_escuela, "") if c_escuela else ""
         nivel_raw = row.get(c_nivel, "") if c_nivel else ""
         
-        docente_nombre_raw = str(row.get(c_docente, "")).strip() if c_docente else ""
-        docente_dni_raw = str(row.get(c_dni_docente, "")).strip() if c_dni_docente else ""
-        docente_email_raw = str(row.get(c_email, "")).strip() if c_email else ""
+        datos_completos_excel = {
+            limpiar_clave_firestore(col): ("" if pd.isna(row.get(col)) else str(row.get(col)).strip()) 
+            for col in df.columns
+        }
 
-        datos_completos_excel = {limpiar_clave_firestore(col): ("" if pd.isna(row.get(col)) else str(row.get(col)).strip()) for col in df.columns}
-
-        doc_data = {
+        base_data = {
             "titulo": str(row.get(c_titulo, "")).strip() if c_titulo else "Sin Título",
             "escuela_raw": str(escuela_raw),
             "escuela_estandarizada": normalizar_escuela(escuela_raw),
@@ -298,32 +352,91 @@ def procesar_e_ingresar_csv(df, anio_edicion):
             "cue": str(row.get(c_cue, "")) if c_cue else "",
             "nivel_raw": str(nivel_raw),
             "nivel_agrupado": agrupar_nivel(nivel_raw),
-            "docente_cargo": docente_nombre_raw,
-            "docente_dni": docente_dni_raw,
-            "docente_email": docente_email_raw,
+            "docente_cargo": str(row.get(c_docente, "")).strip() if c_docente else "",
+            "docente_dni": str(row.get(c_dni_docente, "")).strip() if c_dni_docente else "",
+            "docente_email": str(row.get(c_email, "")).strip() if c_email else "",
             "resumen": str(row.get(c_resumen, "")) if c_resumen else "",
             "drive_pdf": str(row.get(c_pdf, "")) if c_pdf else "",
             "youtube_url": str(row.get(c_youtube, "")) if c_youtube else "",
-            "evaluadores_asignados": [],
-            "estado_evaluacion": "Pendiente",
-            "devolucion": "",
-            "dia_evaluacion": "",
             "anio_edicion": clean_anio,
             "formulario_respuestas_completas": datos_completos_excel
         }
-        
-        batch.set(doc_ref, doc_data)
-        contador += 1
-        
-        if contador % 400 == 0:
+        registros.append({
+            "doc_id": doc_id,
+            "existe": doc_id in ids_existentes,
+            "base_data": base_data
+        })
+    return registros
+
+def ejecutar_importacion_csv(registros, modo_importacion):
+    """
+    modo_importacion:
+      - 'solo_nuevos': inserta solo los que no existen.
+      - 'actualizar_seguro': crea nuevos y actualiza metadatos de existentes SIN pisar evaluadores ni devoluciones.
+      - 'sobrescribir_todo': reemplaza por completo todos los documentos.
+    """
+    batch = db.batch()
+    operaciones = 0
+    nuevos_cnt = 0
+    actualizados_cnt = 0
+
+    for reg in registros:
+        doc_ref = db.collection("proyectos").document(reg["doc_id"])
+        existe = reg["existe"]
+        data = reg["base_data"].copy()
+
+        if modo_importacion == "solo_nuevos":
+            if existe:
+                continue
+            data.update({
+                "evaluadores_asignados": [],
+                "estado_evaluacion": "Pendiente",
+                "devolucion": "",
+                "dia_evaluacion": ""
+            })
+            batch.set(doc_ref, data)
+            nuevos_cnt += 1
+            operaciones += 1
+
+        elif modo_importacion == "actualizar_seguro":
+            if existe:
+                # Actualiza solo datos del formulario; preserva evaluadores, estado y devolución
+                batch.update(doc_ref, data)
+                actualizados_cnt += 1
+            else:
+                data.update({
+                    "evaluadores_asignados": [],
+                    "estado_evaluacion": "Pendiente",
+                    "devolucion": "",
+                    "dia_evaluacion": ""
+                })
+                batch.set(doc_ref, data)
+                nuevos_cnt += 1
+            operaciones += 1
+
+        elif modo_importacion == "sobrescribir_todo":
+            data.update({
+                "evaluadores_asignados": [],
+                "estado_evaluacion": "Pendiente",
+                "devolucion": "",
+                "dia_evaluacion": ""
+            })
+            batch.set(doc_ref, data)
+            if existe:
+                actualizados_cnt += 1
+            else:
+                nuevos_cnt += 1
+            operaciones += 1
+
+        if operaciones > 0 and operaciones % 400 == 0:
             batch.commit()
             batch = db.batch()
-            
-    if contador % 400 != 0:
+
+    if operaciones % 400 != 0:
         batch.commit()
-        
+
     st.cache_data.clear()
-    return contador
+    return nuevos_cnt, actualizados_cnt
 
 # ---------------------------------------------------------
 # 3. AUTENTICACIÓN Y AUTORREGISTRO
@@ -340,25 +453,38 @@ if not st.session_state["logged_in"]:
         password = st.sidebar.text_input("Contraseña", type="password")
         
         if st.sidebar.button("Entrar", type="primary"):
-            users = db.collection("Usuarios").where("email", "==", email.strip().lower()).where("password", "==", password.strip()).get()
+            clean_email = email.strip().lower()
+            users = db.collection("Usuarios").where("email", "==", clean_email).limit(1).get()
             if users:
-                u_data = users[0].to_dict()
-                estado = u_data.get("estado_cuenta", "Activo")
-                if estado == "Pendiente":
-                    st.sidebar.warning("Su cuenta aún está pendiente de activación por un Administrador.")
+                u_doc = users[0]
+                u_data = u_doc.to_dict()
+                es_valida, migrar_hash = verificar_password(password, u_data.get("password", ""))
+                
+                if es_valida:
+                    # Si era contraseña antigua en texto plano, migrarla silenciosamente a bcrypt
+                    if migrar_hash:
+                        db.collection("Usuarios").document(u_doc.id).update({
+                            "password": hashear_password(password)
+                        })
+                        
+                    estado = u_data.get("estado_cuenta", "Activo")
+                    if estado == "Pendiente":
+                        st.sidebar.warning("Su cuenta aún está pendiente de activación por un Administrador.")
+                    else:
+                        st.session_state["logged_in"] = True
+                        st.session_state["user_email"] = u_data["email"]
+                        st.session_state["user_role"] = u_data.get("rol", "evaluador")
+                        st.session_state["user_doc_id"] = u_doc.id
+                        st.rerun()
                 else:
-                    st.session_state["logged_in"] = True
-                    st.session_state["user_email"] = u_data["email"]
-                    st.session_state["user_role"] = u_data["rol"]
-                    st.session_state["user_doc_id"] = users[0].id
-                    st.rerun()
+                    st.sidebar.error("Credenciales incorrectas")
             else:
                 st.sidebar.error("Credenciales incorrectas")
     else:
         st.sidebar.subheader("➕ Solicitud de Registro")
         reg_nombre = st.sidebar.text_input("Nombre y Apellido")
         reg_email = st.sidebar.text_input("Correo electrónico")
-        reg_pass = st.sidebar.text_input("Contraseña deseada", type="password")
+        reg_pass = st.sidebar.text_input("Contraseña deseada (mín. 6 caracteres)", type="password")
         
         if st.sidebar.button("Enviar Registro"):
             if reg_email and reg_pass and reg_nombre:
@@ -374,11 +500,20 @@ if not st.session_state["logged_in"]:
     st.stop()
 
 # ---------------------------------------------------------
-# 4. ROLES, EDICIÓN Y VISTAS
+# 4. REVALIDACIÓN DE SESIÓN, ROLES, EDICIÓN Y VISTAS
 # ---------------------------------------------------------
-rol = st.session_state["user_role"]
-user_email = st.session_state["user_email"]
 user_doc_id = st.session_state.get("user_doc_id", "")
+usuario_actual_db = revalidar_sesion_usuario(user_doc_id)
+
+if not usuario_actual_db:
+    st.session_state["logged_in"] = False
+    st.error("Tu sesión expiró o la cuenta fue desactivada. Por favor, volvé a iniciar sesión.")
+    st.stop()
+
+# Sincronizar siempre el rol y email autorizados desde Firestore
+rol = usuario_actual_db.get("rol", "evaluador")
+user_email = usuario_actual_db.get("email", "")
+st.session_state["user_role"] = rol
 
 st.sidebar.write(f"Usuario: **{user_email}**")
 st.sidebar.write(f"Rol Actual: **{rol.upper()}**")
@@ -419,7 +554,7 @@ if rol in ["admin", "referente"]:
     tabs = st.tabs(tabs_list)
     tab_idx = 0
 
-    # --- TAB EXCLUSIVA ADMIN: CARGA CSV ---
+    # --- TAB EXCLUSIVA ADMIN: CARGA CSV CON PREVISUALIZACIÓN SEGURA ---
     if rol == "admin":
         with tabs[tab_idx]:
             st.subheader(f"Carga Masiva de Respuestas de Forms - Edición {anio_edicion_actual}")
@@ -427,12 +562,53 @@ if rol in ["admin", "referente"]:
             if archivo_subido is not None:
                 try:
                     df_raw = pd.read_csv(archivo_subido) if archivo_subido.name.endswith('.csv') else pd.read_excel(archivo_subido)
-                    st.write(f"📁 **Archivo detectado:** `{archivo_subido.name}` con **{len(df_raw)}** filas.")
+                    registros_prep = preparar_datos_csv(df_raw, anio_edicion_actual)
                     
-                    if st.button(f"🚀 Importar a Firebase para Edición {anio_edicion_actual}", type="primary"):
-                        with st.spinner("Procesando proyectos..."):
-                            total = procesar_e_ingresar_csv(df_raw, anio_edicion_actual)
-                            st.toast(f"✅ ¡Proyectos {anio_edicion_actual} cargados con éxito!", icon="🎉")
+                    total_filas = len(registros_prep)
+                    existentes_cnt = sum(1 for r in registros_prep if r["existe"])
+                    nuevos_cnt = total_filas - existentes_cnt
+
+                    st.info(
+                        f"📁 **Archivo:** `{archivo_subido.name}` | **Total filas:** {total_filas} "
+                        f"(🆕 **{nuevos_cnt}** nuevos | 🔄 **{existentes_cnt}** ya existen en edición {anio_edicion_actual})"
+                    )
+
+                    # Previsualización compacta
+                    df_preview = pd.DataFrame([
+                        {
+                            "ID Generado": r["doc_id"],
+                            "Estado en DB": "🔄 Ya existe" if r["existe"] else "🆕 Nuevo",
+                            "Título": r["base_data"]["titulo"],
+                            "Nivel": r["base_data"]["nivel_agrupado"],
+                            "Escuela": r["base_data"]["escuela_estandarizada"],
+                            "Docente": r["base_data"]["docente_cargo"]
+                        }
+                        for r in registros_prep
+                    ])
+                    st.dataframe(df_preview.head(15), use_container_width=True)
+
+                    opciones_modo = {
+                        "solo_nuevos": "➕ Agregar solo proyectos nuevos (ignorar los ya existentes)",
+                        "actualizar_seguro": "🔄 Actualizar datos básicos de existentes SIN borrar evaluadores ni devoluciones + agregar nuevos",
+                        "sobrescribir_todo": "⚠️ Sobrescribir todo desde cero (borra asignaciones y devoluciones previas)"
+                    }
+                    modo_sel = st.radio(
+                        "Seleccionar comportamiento de importación:",
+                        options=list(opciones_modo.keys()),
+                        format_func=lambda k: opciones_modo[k],
+                        index=1 if existentes_cnt > 0 else 0
+                    )
+
+                    confirmar_sobrescritura = True
+                    if modo_sel == "sobrescribir_todo" and existentes_cnt > 0:
+                        confirmar_sobrescritura = st.checkbox(
+                            f"Confirmo que deseo reiniciar los {existentes_cnt} proyectos existentes y perder sus evaluaciones previas."
+                        )
+
+                    if st.button(f"🚀 Ejecutar Importación ({anio_edicion_actual})", type="primary", disabled=not confirmar_sobrescritura):
+                        with st.spinner("Importando proyectos en lotes seguros..."):
+                            ins, upd = ejecutar_importacion_csv(registros_prep, modo_sel)
+                            st.toast(f"✅ Importación finalizada: {ins} nuevos, {upd} actualizados.", icon="🎉")
                             st.rerun()
                 except Exception as e:
                     st.error(f"Error al procesar el archivo: {e}")
@@ -483,7 +659,7 @@ if rol in ["admin", "referente"]:
                     if p.get('youtube_url'): r2.markdown(f"🎬 [Ver Video]({p.get('youtube_url')})")
                     
                     if p.get('formulario_respuestas_completas'):
-                        with st.popover("📋 Ver todas las respuestas del formulario (127 campos)"):
+                        with st.popover("📋 Ver todas las respuestas del formulario"):
                             st.json(p.get('formulario_respuestas_completas'))
 
                     if rol == "admin" and p.get('devolucion'):
@@ -543,8 +719,6 @@ if rol in ["admin", "referente"]:
             with col_cond:
                 st.markdown("##### 📜 Parámetros Configurables para Acreditación de Puntaje")
                 c_req1, c_req2 = st.columns(2)
-                
-                # Bloqueo de edición si no es Administrador
                 es_disabled_ref = (rol != "admin")
                 
                 with c_req1:
@@ -556,9 +730,11 @@ if rol in ["admin", "referente"]:
                     st.caption("🔒 *Solo el Administrador puede modificar los parámetros de acreditación.*")
 
                 df_asist_all = obtener_asistencias_cached()
-                if not df_asist_all.empty and "proyecto_id" in df_asist_all.columns:
+                df_asist_edicion = df_asist_all[df_asist_all["anio_edicion"] == anio_edicion_actual] if not df_asist_all.empty else pd.DataFrame()
+                
+                if not df_asist_edicion.empty and "proyecto_id" in df_asist_edicion.columns:
                     st.markdown(f"**Historial del Proyecto `{proyecto_sel.get('id_doc')}`:**")
-                    asist_proy = df_asist_all[df_asist_all["proyecto_id"] == proyecto_sel.get('id_doc')]
+                    asist_proy = df_asist_edicion[df_asist_edicion["proyecto_id"] == proyecto_sel.get('id_doc')]
                     if not asist_proy.empty:
                         st.dataframe(asist_proy[["capacitacion", "docente", "presente", "fecha"]], use_container_width=True)
                     else:
@@ -568,8 +744,10 @@ if rol in ["admin", "referente"]:
             st.markdown("##### 📊 Reporte Global de Acreditación y Certificados de Puntaje")
             
             df_asist_all = obtener_asistencias_cached()
-            if not df_asist_all.empty and "proyecto_id" in df_asist_all.columns:
-                asist_validas = df_asist_all[df_asist_all["presente"] == True]
+            df_asist_edicion = df_asist_all[df_asist_all["anio_edicion"] == anio_edicion_actual] if not df_asist_all.empty else pd.DataFrame()
+            
+            if not df_asist_edicion.empty and "proyecto_id" in df_asist_edicion.columns:
+                asist_validas = df_asist_edicion[df_asist_edicion["presente"] == True]
                 resumen_cert = []
                 for _, p_row in df_proyectos.iterrows():
                     p_id = p_row.get("id_doc")
@@ -686,6 +864,7 @@ if rol in ["admin", "referente"]:
                 df_rep = df_rep.drop(columns=["devolucion"])
 
             output = io.BytesIO()
+            listo_descargar = True
             with pd.ExcelWriter(output, engine='xlsxwriter') as writer:
                 if tipo_reporte == "Reporte Consolidado General":
                     df_rep.to_excel(writer, sheet_name='Proyectos_General', index=False)
@@ -698,7 +877,8 @@ if rol in ["admin", "referente"]:
                     cols_exist = [c for c in cols_eval if c in df_rep.columns]
                     df_rep[cols_exist].to_excel(writer, sheet_name='Asignaciones', index=False)
                 elif tipo_reporte == "Reporte de Asistencia a Capacitación o Día Específico":
-                    df_asist = obtener_asistencias_cached()
+                    df_asist_all = obtener_asistencias_cached()
+                    df_asist = df_asist_all[df_asist_all["anio_edicion"] == anio_edicion_actual] if not df_asist_all.empty else pd.DataFrame()
                     if not df_asist.empty:
                         eventos_disponibles = ["TODOS LOS EVENTOS"] + df_asist["capacitacion"].unique().tolist()
                         evento_filtro = st.selectbox("Filtrar por Capacitación o Día de Feria:", eventos_disponibles)
@@ -707,13 +887,17 @@ if rol in ["admin", "referente"]:
                             df_asist = df_asist[df_asist["capacitacion"] == evento_filtro]
                         
                         df_asist.to_excel(writer, sheet_name='Asistencias_Filtradas', index=False)
+                    else:
+                        listo_descargar = False
+                        st.info(f"No hay asistencias registradas para la edición {anio_edicion_actual}.")
 
-            st.download_button(
-                label=f"📥 Descargar {tipo_reporte} ({anio_edicion_actual}).xlsx",
-                data=output.getvalue(),
-                file_name=f"{tipo_reporte.replace(' ', '_')}_{anio_edicion_actual}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            )
+            if listo_descargar:
+                st.download_button(
+                    label=f"📥 Descargar {tipo_reporte} ({anio_edicion_actual}).xlsx",
+                    data=output.getvalue(),
+                    file_name=f"{tipo_reporte.replace(' ', '_')}_{anio_edicion_actual}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                )
     tab_idx += 1
 
     # --- TAB EXCLUSIVA ADMIN: FICHA DE EVALUADORES Y DESASIGNACIÓN MASIVA ---
@@ -829,27 +1013,32 @@ if rol in ["admin", "referente"]:
 
                 st.divider()
                 st.markdown("##### 🗑️ Eliminar Cuenta de Usuario")
-                user_del_email = st.selectbox("Seleccionar cuenta a eliminar:", df_u["email"].tolist(), key="sel_del_user")
-                u_del_data = df_u[df_u["email"] == user_del_email].iloc[0]
-                
-                st.warning(f"⚠️ **Atención:** Se eliminará de forma permanente el usuario `{user_del_email}` ({u_del_data.get('nombre_completo')}).")
-                
-                if st.button(f"🗑️ Confirmar Eliminar Cuenta `{user_del_email}`", type="primary"):
-                    eliminar_usuario_firestore(u_del_data["id_doc"])
-                    st.toast("✅ Usuario eliminado correctamente", icon="🗑️")
-                    st.rerun()
+                usuarios_eliminables = df_u[df_u["email"] != user_email]["email"].tolist()
+                if usuarios_eliminables:
+                    user_del_email = st.selectbox("Seleccionar cuenta a eliminar:", usuarios_eliminables, key="sel_del_user")
+                    u_del_data = df_u[df_u["email"] == user_del_email].iloc[0]
+                    
+                    st.warning(f"⚠️ **Atención:** Se eliminará de forma permanente el usuario `{user_del_email}` ({u_del_data.get('nombre_completo')}).")
+                    
+                    if st.button(f"🗑️ Confirmar Eliminar Cuenta `{user_del_email}`", type="primary"):
+                        eliminar_usuario_firestore(u_del_data["id_doc"])
+                        st.toast("✅ Usuario eliminado correctamente", icon="🗑️")
+                        st.rerun()
 
 # 2. PERFIL: EVALUADOR
 elif rol == "evaluador":
     st.title(f"📝 Portal de Evaluación Pedagógica ({anio_edicion_actual})")
     
     with st.sidebar.expander("📄 Mi Curriculum Vitae (CV)"):
-        cv_link_input = st.text_input("Enlace a CV (Google Drive / Dropbox):")
+        cv_link_input = st.text_input("Enlace a CV (Google Drive / Dropbox):", value=usuario_actual_db.get("cv_url", ""))
         if st.button("Guardar Enlace CV"):
-            if cv_link_input and user_doc_id:
-                guardar_cv_evaluador(user_doc_id, cv_link_input)
-                st.toast("✅ Enlace de CV guardado", icon="📄")
-                st.rerun()
+            if cv_link_input:
+                if cv_link_input.strip().startswith(("http://", "https://")):
+                    guardar_cv_evaluador(user_doc_id, cv_link_input)
+                    st.toast("✅ Enlace de CV guardado", icon="📄")
+                    st.rerun()
+                else:
+                    st.warning("Ingresá una URL válida (que comience con http:// o https://).")
 
     proyectos = obtener_proyectos_evaluador(user_email)
     proyectos_anio = [p for p in proyectos if p.get("anio_edicion", "2026") == anio_edicion_actual]
