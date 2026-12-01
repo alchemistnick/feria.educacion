@@ -4,9 +4,20 @@ import firebase_admin
 from firebase_admin import credentials, firestore
 import re
 import io
-import bcrypt
+import hashlib
+import secrets
 
 st.set_page_config(page_title="Feria Educación, Arte, Ciencia y Tecnología", page_icon="🔬", layout="wide")
+
+# Ocultar barra superior de Streamlit (incluye acceso a GitHub, Share/Fork y menú)
+st.markdown("""
+    <style>
+        #MainMenu {visibility: hidden;}
+        header[data-testid="stHeader"] {visibility: hidden; height: 0%;}
+        .stDeployButton {display: none !important;}
+        footer {visibility: hidden;}
+    </style>
+""", unsafe_allow_html=True)
 
 # ---------------------------------------------------------
 # 1. INICIALIZACIÓN Y CACHÉ OPTIMIZADO
@@ -59,8 +70,9 @@ def limpiar_clave_firestore(texto):
     return clean.strip()[:150]
 
 def hashear_password(password_plano: str) -> str:
-    salt = bcrypt.gensalt()
-    return bcrypt.hashpw(password_plano.strip().encode('utf-8'), salt).decode('utf-8')
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac('sha256', password_plano.strip().encode('utf-8'), salt.encode('utf-8'), 100_000)
+    return f"pbkdf2${salt}${dk.hex()}"
 
 def verificar_password(password_plano: str, password_guardada: str) -> tuple[bool, bool]:
     """
@@ -69,14 +81,14 @@ def verificar_password(password_plano: str, password_guardada: str) -> tuple[boo
     """
     if not password_guardada:
         return False, False
-    if password_guardada.startswith("$2b$") or password_guardada.startswith("$2a$"):
+    if password_guardada.startswith("pbkdf2$"):
         try:
-            valida = bcrypt.checkpw(password_plano.strip().encode('utf-8'), password_guardada.encode('utf-8'))
-            return valida, False
+            _, salt, hash_hex = password_guardada.split("$")
+            dk = hashlib.pbkdf2_hmac('sha256', password_plano.strip().encode('utf-8'), salt.encode('utf-8'), 100_000)
+            return secrets.compare_digest(dk.hex(), hash_hex), False
         except ValueError:
             return False, False
     else:
-        # Compatibilidad temporal con contraseñas legadas en texto plano
         valida = (password_plano.strip() == password_guardada.strip())
         return valida, valida
 
@@ -108,7 +120,7 @@ def obtener_usuarios_cached():
     data = []
     for doc in docs:
         d = doc.to_dict() | {"id_doc": doc.id}
-        d.pop("password", None)  # Nunca exponer hashes en memoria caché
+        d.pop("password", None)
         data.append(d)
     df = pd.DataFrame(data)
     
@@ -160,8 +172,8 @@ def autorregistro_usuario(email, password, nombre):
         "email": clean_email,
         "password": hashear_password(password),
         "nombre_completo": nombre.strip(),
-        "rol": "evaluador",  # Siempre nace como evaluador
-        "estado_cuenta": "Pendiente",  # Siempre requiere aprobación
+        "rol": "evaluador",
+        "estado_cuenta": "Pendiente",
         "nivel_especialidad": "Sin Definir",
         "dias_disponibles": [],
         "cv_url": "",
@@ -171,7 +183,6 @@ def autorregistro_usuario(email, password, nombre):
     return True, "Solicitud enviada. Un administrador activará su cuenta en breve."
 
 def revalidar_sesion_usuario(doc_id):
-    """Verifica en tiempo real que el usuario siga activo y obtiene su rol autorizado."""
     if not doc_id:
         return None
     doc = db.collection("Usuarios").document(doc_id).get()
@@ -215,7 +226,6 @@ def desasignar_evaluador_de_proyectos(email, anio_edicion):
             "estado_evaluacion": "Asignado" if nuevos else "Pendiente"
         })
         cont += 1
-        # Respetar límite de 500 operaciones por lote en Firestore
         if cont % 400 == 0:
             batch.commit()
             batch = db.batch()
@@ -246,7 +256,6 @@ def agregar_comentario_evaluador(doc_id, comentario_texto, autor, anio_edicion):
         "autor": autor,
         "texto": comentario_texto
     }
-    # ArrayUnion evita sobrescrituras concurrentes
     doc_ref.update({"comentarios_interanuales": firestore.ArrayUnion([nuevo_item])})
     st.cache_data.clear()
 
@@ -310,7 +319,6 @@ def asignacion_automatica(tamano_grupo, filtro_nivel, filtro_dia, anio_edicion):
     return asig_count, f"Se asignaron exitosamente {asig_count} proyectos de {filtro_nivel} para la edición {anio_edicion}."
 
 def preparar_datos_csv(df, anio_edicion):
-    """Parsea el DataFrame subido y detecta cuáles IDs ya existen en Firestore."""
     clean_anio = str(anio_edicion).strip()
     df_existentes = obtener_proyectos_cached()
     ids_existentes = set(df_existentes["id_doc"].tolist()) if not df_existentes.empty else set()
@@ -369,12 +377,6 @@ def preparar_datos_csv(df, anio_edicion):
     return registros
 
 def ejecutar_importacion_csv(registros, modo_importacion):
-    """
-    modo_importacion:
-      - 'solo_nuevos': inserta solo los que no existen.
-      - 'actualizar_seguro': crea nuevos y actualiza metadatos de existentes SIN pisar evaluadores ni devoluciones.
-      - 'sobrescribir_todo': reemplaza por completo todos los documentos.
-    """
     batch = db.batch()
     operaciones = 0
     nuevos_cnt = 0
@@ -400,7 +402,6 @@ def ejecutar_importacion_csv(registros, modo_importacion):
 
         elif modo_importacion == "actualizar_seguro":
             if existe:
-                # Actualiza solo datos del formulario; preserva evaluadores, estado y devolución
                 batch.update(doc_ref, data)
                 actualizados_cnt += 1
             else:
@@ -461,7 +462,6 @@ if not st.session_state["logged_in"]:
                 es_valida, migrar_hash = verificar_password(password, u_data.get("password", ""))
                 
                 if es_valida:
-                    # Si era contraseña antigua en texto plano, migrarla silenciosamente a bcrypt
                     if migrar_hash:
                         db.collection("Usuarios").document(u_doc.id).update({
                             "password": hashear_password(password)
@@ -510,7 +510,6 @@ if not usuario_actual_db:
     st.error("Tu sesión expiró o la cuenta fue desactivada. Por favor, volvé a iniciar sesión.")
     st.stop()
 
-# Sincronizar siempre el rol y email autorizados desde Firestore
 rol = usuario_actual_db.get("rol", "evaluador")
 user_email = usuario_actual_db.get("email", "")
 st.session_state["user_role"] = rol
@@ -573,7 +572,6 @@ if rol in ["admin", "referente"]:
                         f"(🆕 **{nuevos_cnt}** nuevos | 🔄 **{existentes_cnt}** ya existen en edición {anio_edicion_actual})"
                     )
 
-                    # Previsualización compacta
                     df_preview = pd.DataFrame([
                         {
                             "ID Generado": r["doc_id"],
