@@ -6,6 +6,7 @@ import re
 import io
 import hashlib
 import secrets
+from itertools import combinations
 
 st.set_page_config(page_title="Feria Educación, Arte, Ciencia y Tecnología", page_icon="🔬", layout="wide")
 
@@ -75,10 +76,6 @@ def hashear_password(password_plano: str) -> str:
     return f"pbkdf2${salt}${dk.hex()}"
 
 def verificar_password(password_plano: str, password_guardada: str) -> tuple[bool, bool]:
-    """
-    Devuelve (es_valida, requiere_migracion_a_hash).
-    Soporta transición transparente desde contraseñas en texto plano existentes.
-    """
     if not password_guardada:
         return False, False
     if password_guardada.startswith("pbkdf2$"):
@@ -277,30 +274,111 @@ def asignar_evaluadores_manual(proyecto_id, lista_evaluadores):
     })
     st.cache_data.clear()
 
-def asignacion_automatica(tamano_grupo, filtro_nivel, filtro_dia, anio_edicion):
+def guardar_devolucion_evaluador(proyecto_id, eval_doc_id, eval_email, texto_devolucion):
+    """
+    Guarda la devolución individual del evaluador sin pisar la de su compañero
+    y actualiza el texto consolidado del proyecto.
+    """
+    doc_ref = db.collection("proyectos").document(proyecto_id)
+    doc_snap = doc_ref.get()
+    if not doc_snap.exists:
+        return
+    data = doc_snap.to_dict()
+    devs_map = data.get("devoluciones_por_evaluador", {})
+    if not isinstance(devs_map, dict):
+        devs_map = {}
+
+    devs_map[eval_doc_id] = {
+        "email": eval_email,
+        "texto": texto_devolucion.strip(),
+        "fecha": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M")
+    }
+
+    # Consolidar texto legible para reportes y vista general
+    partes = [
+        f"[{v.get('email', k)}]: {v.get('texto', '')}"
+        for k, v in devs_map.items()
+        if str(v.get("texto", "")).strip()
+    ]
+    devolucion_consolidada = "\n\n".join(partes)
+
+    doc_ref.update({
+        f"devoluciones_por_evaluador.{eval_doc_id}": devs_map[eval_doc_id],
+        "devolucion": devolucion_consolidada,
+        "estado_evaluacion": "Evaluado" if devolucion_consolidada else "Asignado"
+    })
+    st.cache_data.clear()
+
+def asignacion_automatica_equilibrada(tamano_grupo, filtro_nivel, filtro_dia, anio_edicion, solo_sin_asignar=True):
+    """
+    Asigna evaluadores equilibrando carga total de la edición y evitando repetir
+    duplas/triejas ya conformadas.
+    """
     df_p = obtener_proyectos_cached()
     df_u = obtener_usuarios_cached()
-    
+    clean_anio = str(anio_edicion).strip()
+
     if df_p.empty or df_u.empty:
         return 0, "No hay proyectos o evaluadores cargados."
-        
+
     evaluadores = df_u[(df_u["rol"] == "evaluador") & (df_u["estado_cuenta"] == "Activo")].to_dict('records')
     eval_filtrados = [
-        e for e in evaluadores 
-        if e.get("nivel_especialidad") == filtro_nivel 
+        e for e in evaluadores
+        if e.get("nivel_especialidad") == filtro_nivel
         and filtro_dia in e.get("dias_disponibles", [])
     ]
-    
+
     if len(eval_filtrados) < tamano_grupo:
-        return 0, f"Insuficientes evaluadores habilitados ({len(eval_filtrados)}) para formar grupos de {tamano_grupo}."
-    
-    df_target = df_p[(df_p["nivel_agrupado"] == filtro_nivel) & (df_p["anio_edicion"] == str(anio_edicion).strip())]
+        return 0, f"Insuficientes evaluadores habilitados ({len(eval_filtrados)}) para formar equipos de {tamano_grupo} el día {filtro_dia}."
+
+    df_edicion = df_p[df_p["anio_edicion"] == clean_anio]
+    df_target = df_edicion[df_edicion["nivel_agrupado"] == filtro_nivel].copy()
+
+    if solo_sin_asignar:
+        df_target = df_target[df_target["evaluadores_asignados"].apply(lambda x: len(normalizar_lista(x)) == 0)]
+
     proyectos_target = df_target.to_dict('records')
+    if not proyectos_target:
+        return 0, f"No hay proyectos {'pendientes de asignación' if solo_sin_asignar else 'disponibles'} en {filtro_nivel} ({clean_anio})."
+
+    # Calcular carga actual de cada evaluador en toda la edición (excluyendo los que se van a reasignar)
+    ids_target = {p["id_doc"] for p in proyectos_target}
+    carga_eval = {e["email"]: 0 for e in eval_filtrados}
+    pares_usados = {}  # (email_a, email_b) -> cantidad de veces juntos
+
+    for _, row in df_edicion.iterrows():
+        if row["id_doc"] in ids_target:
+            continue
+        asignados = normalizar_lista(row.get("evaluadores_asignados"))
+        for em in asignados:
+            if em in carga_eval:
+                carga_eval[em] += 1
+        for a, b in combinations(sorted(set(asignados)), 2):
+            pares_usados[(a, b)] = pares_usados.get((a, b), 0) + 1
+
+    emails_disponibles = [e["email"] for e in eval_filtrados]
+    todas_combinaciones = list(combinations(sorted(emails_disponibles), tamano_grupo))
+
     asig_count = 0
     batch = db.batch()
-    
-    for i, p in enumerate(proyectos_target):
-        seleccionados = [eval_filtrados[(i*tamano_grupo + j) % len(eval_filtrados)]["email"] for j in range(tamano_grupo)]
+
+    for p in proyectos_target:
+        # Elegir la combinación que minimice: (1) carga máxima del equipo, (2) suma de cargas, (3) repetición de pares
+        mejor_equipo = min(
+            todas_combinaciones,
+            key=lambda equipo: (
+                max(carga_eval[em] for em in equipo),
+                sum(carga_eval[em] for em in equipo),
+                sum(pares_usados.get((a, b), 0) for a, b in combinations(equipo, 2))
+            )
+        )
+
+        seleccionados = list(mejor_equipo)
+        for em in seleccionados:
+            carga_eval[em] += 1
+        for a, b in combinations(mejor_equipo, 2):
+            pares_usados[(a, b)] = pares_usados.get((a, b), 0) + 1
+
         doc_ref = db.collection("proyectos").document(p["id_doc"])
         batch.update(doc_ref, {
             "evaluadores_asignados": seleccionados,
@@ -311,12 +389,14 @@ def asignacion_automatica(tamano_grupo, filtro_nivel, filtro_dia, anio_edicion):
         if asig_count % 400 == 0:
             batch.commit()
             batch = db.batch()
-            
+
     if asig_count % 400 != 0:
         batch.commit()
-        
+
     st.cache_data.clear()
-    return asig_count, f"Se asignaron exitosamente {asig_count} proyectos de {filtro_nivel} para la edición {anio_edicion}."
+    min_c = min(carga_eval.values())
+    max_c = max(carga_eval.values())
+    return asig_count, f"Se asignaron {asig_count} proyectos de {filtro_nivel} ({filtro_dia}). Carga por evaluador: entre {min_c} y {max_c} proyectos."
 
 def preparar_datos_csv(df, anio_edicion):
     clean_anio = str(anio_edicion).strip()
@@ -394,6 +474,7 @@ def ejecutar_importacion_csv(registros, modo_importacion):
                 "evaluadores_asignados": [],
                 "estado_evaluacion": "Pendiente",
                 "devolucion": "",
+                "devoluciones_por_evaluador": {},
                 "dia_evaluacion": ""
             })
             batch.set(doc_ref, data)
@@ -409,6 +490,7 @@ def ejecutar_importacion_csv(registros, modo_importacion):
                     "evaluadores_asignados": [],
                     "estado_evaluacion": "Pendiente",
                     "devolucion": "",
+                    "devoluciones_por_evaluador": {},
                     "dia_evaluacion": ""
                 })
                 batch.set(doc_ref, data)
@@ -420,6 +502,7 @@ def ejecutar_importacion_csv(registros, modo_importacion):
                 "evaluadores_asignados": [],
                 "estado_evaluacion": "Pendiente",
                 "devolucion": "",
+                "devoluciones_por_evaluador": {},
                 "dia_evaluacion": ""
             })
             batch.set(doc_ref, data)
@@ -793,7 +876,7 @@ if rol in ["admin", "referente"]:
     if rol == "admin":
         with tabs[tab_idx]:
             st.subheader(f"Asignación / Desasignación de Evaluadores ({anio_edicion_actual})")
-            st.markdown("#### ⚡ Asignación Automática")
+            st.markdown("#### ⚡ Asignación Automática Equilibrada")
             col_a1, col_a2, col_a3, col_a4 = st.columns(4)
             with col_a1:
                 modo_grupo = st.radio("Formato", ["Duplas (2)", "Triejas (3)"])
@@ -803,15 +886,26 @@ if rol in ["admin", "referente"]:
             with col_a3:
                 auto_dia = st.selectbox("Día", ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"])
             with col_a4:
-                st.write("")
-                st.write("")
-                if st.button("Generar y Asignar", type="primary"):
-                    cant, msg = asignacion_automatica(tamano, auto_nivel, auto_dia, anio_edicion_actual)
-                    if cant > 0:
-                        st.toast("✅ Asignación automática completada", icon="🎯")
-                        st.rerun()
-                    else:
-                        st.error(msg)
+                alcance_asig = st.radio(
+                    "Proyectos a procesar",
+                    ["Solo sin asignar", "Reasignar todos del nivel"],
+                    index=0
+                )
+                solo_sin = (alcance_asig == "Solo sin asignar")
+
+            confirmar_reasig = True
+            if not solo_sin:
+                confirmar_reasig = st.checkbox(
+                    f"⚠️ Confirmo que deseo sobrescribir las asignaciones existentes en {auto_nivel} ({anio_edicion_actual})."
+                )
+
+            if st.button("🎯 Generar y Asignar Equilibradamente", type="primary", disabled=not confirmar_reasig):
+                cant, msg = asignacion_automatica_equilibrada(tamano, auto_nivel, auto_dia, anio_edicion_actual, solo_sin_asignar=solo_sin)
+                if cant > 0:
+                    st.toast(f"✅ {msg}", icon="🎯")
+                    st.rerun()
+                else:
+                    st.error(msg)
 
             st.divider()
             st.markdown("#### 🛠️ Asignación / Desasignación Manual por Proyecto")
@@ -1061,21 +1155,34 @@ elif rol == "evaluador":
                 
                 st.divider()
                 st.subheader("Devolución Pedagógica Cualitativa")
-                
-                devolucion_actual = p.get('devolucion', '')
+
+                # Mostrar observaciones de otros compañeros de dupla/trieja si existen
+                devs_map = p.get("devoluciones_por_evaluador", {})
+                if isinstance(devs_map, dict):
+                    otros_aportes = [
+                        v for k, v in devs_map.items()
+                        if k != user_doc_id and str(v.get("texto", "")).strip()
+                    ]
+                    if otros_aportes:
+                        st.markdown("**Aportes de otros integrantes del equipo evaluador:**")
+                        for ap in otros_aportes:
+                            st.caption(f"👤 **{ap.get('email')}** ({ap.get('fecha', '')}): {ap.get('texto')}")
+
+                mi_dev_guardada = ""
+                if isinstance(devs_map, dict) and user_doc_id in devs_map:
+                    mi_dev_guardada = devs_map[user_doc_id].get("texto", "")
+                elif p.get("devolucion"):
+                    mi_dev_guardada = str(p.get("devolucion", ""))
+
                 devolucion = st.text_area(
-                    "Registro de observaciones y retroalimentación pedagógica para el proyecto (sin puntaje):", 
-                    value=str(devolucion_actual), 
+                    "Tu registro de observaciones y retroalimentación pedagógica para el proyecto (sin puntaje):", 
+                    value=mi_dev_guardada, 
                     key=f"d_{p['id_doc']}"
                 )
                 
-                if st.button("Guardar Devolución", key=f"btn_{p['id_doc']}"):
-                    db.collection("proyectos").document(p['id_doc']).update({
-                        "devolucion": devolucion,
-                        "estado_evaluacion": "Evaluado"
-                    })
-                    st.cache_data.clear()
-                    st.toast("✅ Devolución guardada con éxito", icon="💾")
+                if st.button("Guardar Mi Devolución", key=f"btn_{p['id_doc']}"):
+                    guardar_devolucion_evaluador(p['id_doc'], user_doc_id, user_email, devolucion)
+                    st.toast("✅ Tu devolución fue guardada sin pisar al resto del equipo", icon="💾")
                     st.success("Guardado en Firebase.")
     else:
         st.info(f"No tenés proyectos asignados para la edición {anio_edicion_actual}.")
