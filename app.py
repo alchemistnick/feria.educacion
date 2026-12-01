@@ -17,6 +17,21 @@ st.markdown("""
         header[data-testid="stHeader"] {visibility: hidden; height: 0%;}
         .stDeployButton {display: none !important;}
         footer {visibility: hidden;}
+        .ficha-badge {
+            display: inline-block;
+            padding: 3px 10px;
+            border-radius: 12px;
+            font-size: 0.82rem;
+            font-weight: 600;
+            margin-right: 6px;
+            margin-bottom: 6px;
+        }
+        .badge-cod { background-color: #e8f0fe; color: #1967d2; border: 1px solid #d2e3fc; }
+        .badge-niv { background-color: #f3e8fd; color: #7627bb; border: 1px solid #e9d2fd; }
+        .badge-mod { background-color: #e6f4ea; color: #137333; border: 1px solid #ceead6; }
+        .badge-est-ok { background-color: #e6f4ea; color: #137333; }
+        .badge-est-asig { background-color: #fef7e0; color: #b06000; }
+        .badge-est-pend { background-color: #f1f3f4; color: #5f6368; }
     </style>
 """, unsafe_allow_html=True)
 
@@ -58,6 +73,16 @@ def agrupar_nivel(nivel_raw):
         return "SECUNDARIA / SUPERIOR"
     return "OTRO"
 
+def normalizar_modalidad(mod_raw, formulario_dict=None):
+    """Extrae y estandariza la modalidad del proyecto."""
+    val = str(mod_raw).strip() if (pd.notna(mod_raw) and str(mod_raw).strip()) else ""
+    if not val and isinstance(formulario_dict, dict):
+        for k, v in formulario_dict.items():
+            if "modalidad" in str(k).lower() and str(v).strip():
+                val = str(v).strip()
+                break
+    return val if val else "Común / Sin Especificar"
+
 def normalizar_lista(val):
     if isinstance(val, list):
         return [str(x) for x in val if x]
@@ -70,6 +95,23 @@ def limpiar_dni(dni_raw):
         return ""
     solo_digitos = re.sub(r'\D', '', str(dni_raw))
     return solo_digitos if solo_digitos else str(dni_raw).strip()
+
+def generar_codigo_corto(doc_id: str, anio_edicion: str) -> str:
+    clean_anio = str(anio_edicion).strip()
+    sufijo_anio = clean_anio[-2:] if len(clean_anio) >= 2 else "26"
+    m = re.search(r'(\d+)$', str(doc_id))
+    num = m.group(1) if m else "000"
+    return f"F{sufijo_anio}-{num}"
+
+def normalizar_codigo_match(codigo_raw: str) -> str:
+    if pd.isna(codigo_raw):
+        return ""
+    s = str(codigo_raw).strip().upper()
+    s = re.sub(r'[\s_]+', '-', s)
+    m = re.match(r'^(F\d{2})(\d+)$', s)
+    if m:
+        s = f"{m.group(1)}-{m.group(2)}"
+    return s
 
 def limpiar_clave_firestore(texto):
     clean = str(texto).replace("\n", " ").replace("\r", " ")
@@ -96,7 +138,7 @@ def verificar_password(password_plano: str, password_guardada: str) -> tuple[boo
         return valida, valida
 
 # ---------------------------------------------------------
-# 2. FUNCIONES DE CONSULTA Y GESTIÓN
+# 2. FUNCIONES DE CONSULTA, ALERTAS Y GESTIÓN
 # ---------------------------------------------------------
 @st.cache_data(ttl=120)
 def obtener_proyectos_cached():
@@ -105,6 +147,11 @@ def obtener_proyectos_cached():
     for doc in docs:
         d = doc.to_dict() | {"id_doc": doc.id}
         d["evaluadores_asignados"] = normalizar_lista(d.get("evaluadores_asignados"))
+        anio = str(d.get("anio_edicion", "2026")).strip()
+        d["anio_edicion"] = anio
+        if not d.get("codigo_corto"):
+            d["codigo_corto"] = generar_codigo_corto(doc.id, anio)
+        d["modalidad"] = normalizar_modalidad(d.get("modalidad", ""), d.get("formulario_respuestas_completas"))
         data.append(d)
         
     df = pd.DataFrame(data)
@@ -113,8 +160,8 @@ def obtener_proyectos_cached():
             df["nivel_agrupado"] = df["nivel_raw"].apply(agrupar_nivel) if "nivel_raw" in df.columns else "Sin Agrupar"
         if "escuela_estandarizada" not in df.columns:
             df["escuela_estandarizada"] = "Sin Especificar"
-        if "anio_edicion" not in df.columns:
-            df["anio_edicion"] = "2026"
+        if "modalidad" not in df.columns:
+            df["modalidad"] = "Común / Sin Especificar"
     return df
 
 @st.cache_data(ttl=120)
@@ -183,8 +230,97 @@ def obtener_proyectos_evaluador(email):
     for doc in docs:
         d = doc.to_dict() | {"id_doc": doc.id}
         d["evaluadores_asignados"] = normalizar_lista(d.get("evaluadores_asignados"))
+        anio = str(d.get("anio_edicion", "2026")).strip()
+        d["anio_edicion"] = anio
+        if not d.get("codigo_corto"):
+            d["codigo_corto"] = generar_codigo_corto(doc.id, anio)
+        d["modalidad"] = normalizar_modalidad(d.get("modalidad", ""), d.get("formulario_respuestas_completas"))
         proys.append(d)
     return proys
+
+def extraer_alertas_inscripcion(df_proyectos):
+    """
+    Escanea todas las respuestas del formulario de inscripción de cada proyecto
+    en busca de restricciones alimenticias, alergias, salud, accesibilidad
+    u observaciones importantes de estudiantes/docentes.
+    """
+    kw_col_alimentacion = [
+        "aliment", "celiac", "celíac", "tacc", "alerg", "intoleran",
+        "dieta", "vianda", "comida", "restricci", "vegano", "vegetariano", "diabetes"
+    ]
+    kw_col_salud = [
+        "salud", "medic", "enfermedad", "discapacidad", "cud", "accesibilidad",
+        "movilidad", "acompañante", "acompanante", "cuidado", "condición", "condicion"
+    ]
+    kw_col_observaciones = [
+        "observaci", "aclaraci", "importante", "considerar", "requerimiento",
+        "necesidad", "comentario", "detalle adicional"
+    ]
+    kw_val_alerta = [
+        "celiac", "celíac", "sin tacc", "alerg", "alérg", "intoleran", "diabet",
+        "hipertens", "asma", "epilep", "vegetari", "vegano", "discapacidad",
+        "silla de ruedas", "cud", "medicaci", "medicación", "restricci", "intolerancia",
+        "lactosa", "frutos secos", "gluten", "insulina", "hipoacus", "ciego", "baja visión"
+    ]
+    respuestas_vacias = {
+        "", "no", "ninguno", "ninguna", "nada", "sin observaciones",
+        "no aplica", "n/a", "-", "--", "sin novedades", "ningún", "ningun", "no posee", "no tiene"
+    }
+
+    registros_alertas = []
+    if df_proyectos.empty:
+        return pd.DataFrame()
+
+    for _, p in df_proyectos.iterrows():
+        form_resp = p.get("formulario_respuestas_completas")
+        if not isinstance(form_resp, dict):
+            continue
+
+        cod_c = p.get("codigo_corto", p.get("id_doc"))
+        titulo = p.get("titulo", "Sin Título")
+        escuela = p.get("escuela_estandarizada", "N/A")
+        nivel = p.get("nivel_agrupado", "N/A")
+        modalidad = p.get("modalidad", "N/A")
+        docente = p.get("docente_cargo") or p.get("docente_email") or "N/A"
+        dni_doc = p.get("docente_dni", "")
+
+        for pregunta, respuesta in form_resp.items():
+            preg_str = str(pregunta).strip()
+            resp_str = str(respuesta).strip() if pd.notna(respuesta) else ""
+            resp_lower = resp_str.lower()
+            preg_lower = preg_str.lower()
+
+            if not resp_str or resp_lower in respuestas_vacias:
+                continue
+
+            categoria = None
+            if any(k in preg_lower for k in kw_col_alimentacion):
+                categoria = "🍽️ Alimentación / Alergias"
+            elif any(k in preg_lower for k in kw_col_salud):
+                categoria = "🏥 Salud / Accesibilidad"
+            elif any(k in preg_lower for k in kw_col_observaciones):
+                categoria = "📌 Observación Importante"
+            elif any(k in resp_lower for k in kw_val_alerta):
+                # Detectado por contenido aunque el nombre de la columna sea genérico
+                if any(k in resp_lower for k in ["celiac", "celíac", "tacc", "alerg", "alérg", "vegetari", "vegano", "lactosa", "gluten", "frutos secos", "diabet"]):
+                    categoria = "🍽️ Alimentación / Alergias"
+                else:
+                    categoria = "🏥 Salud / Accesibilidad"
+
+            if categoria:
+                registros_alertas.append({
+                    "Categoría": categoria,
+                    "Código": cod_c,
+                    "Proyecto": titulo,
+                    "Nivel": nivel,
+                    "Modalidad": modalidad,
+                    "Escuela": escuela,
+                    "Docente (DNI)": f"{docente} ({dni_doc})" if dni_doc else docente,
+                    "Campo del Formulario": preg_str,
+                    "Detalle Declarado": resp_str
+                })
+
+    return pd.DataFrame(registros_alertas)
 
 def autorregistro_usuario(email, password, nombre):
     clean_email = email.strip().lower()
@@ -439,6 +575,7 @@ def preparar_datos_csv(df, anio_edicion):
     c_distrito = col_search(['distrito escolar', 'distrito'])
     c_cue = col_search(['cue'])
     c_nivel = col_search(['nivel educativo', 'nivel'])
+    c_modalidad = col_search(['modalidad', 'orientación', 'orientacion', 'área temática', 'area tematica'])
     c_docente = col_search(['docente a cargo del proyecto', 'docente', 'nombre'])
     c_dni_docente = col_search(['dni - docente', 'dni docente', 'dni'])
     c_email = col_search(['correo electrónico - docente', 'email', 'correo'])
@@ -449,8 +586,10 @@ def preparar_datos_csv(df, anio_edicion):
     registros = []
     for idx, row in df.iterrows():
         doc_id = f"PROY-{clean_anio}-{idx+1:03d}"
+        cod_corto = generar_codigo_corto(doc_id, clean_anio)
         escuela_raw = row.get(c_escuela, "") if c_escuela else ""
         nivel_raw = row.get(c_nivel, "") if c_nivel else ""
+        mod_raw = row.get(c_modalidad, "") if c_modalidad else ""
         
         datos_completos_excel = {
             limpiar_clave_firestore(col): ("" if pd.isna(row.get(col)) else str(row.get(col)).strip()) 
@@ -458,6 +597,7 @@ def preparar_datos_csv(df, anio_edicion):
         }
 
         base_data = {
+            "codigo_corto": cod_corto,
             "titulo": str(row.get(c_titulo, "")).strip() if c_titulo else "Sin Título",
             "escuela_raw": str(escuela_raw),
             "escuela_estandarizada": normalizar_escuela(escuela_raw),
@@ -465,6 +605,7 @@ def preparar_datos_csv(df, anio_edicion):
             "cue": str(row.get(c_cue, "")) if c_cue else "",
             "nivel_raw": str(nivel_raw),
             "nivel_agrupado": agrupar_nivel(nivel_raw),
+            "modalidad": normalizar_modalidad(mod_raw, datos_completos_excel),
             "docente_cargo": str(row.get(c_docente, "")).strip() if c_docente else "",
             "docente_dni": limpiar_dni(row.get(c_dni_docente, "")) if c_dni_docente else "",
             "docente_email": str(row.get(c_email, "")).strip() if c_email else "",
@@ -476,6 +617,7 @@ def preparar_datos_csv(df, anio_edicion):
         }
         registros.append({
             "doc_id": doc_id,
+            "codigo_corto": cod_corto,
             "existe": doc_id in ids_existentes,
             "base_data": base_data
         })
@@ -547,18 +689,113 @@ def ejecutar_importacion_csv(registros, modo_importacion):
     st.cache_data.clear()
     return nuevos_cnt, actualizados_cnt
 
+def procesar_match_evaluaciones_forms(df_eval_csv, col_codigo, cols_devolucion, col_evaluador, df_proyectos_edicion):
+    mapa_codigo_a_proy = {}
+    for _, p in df_proyectos_edicion.iterrows():
+        cod = normalizar_codigo_match(p.get("codigo_corto", ""))
+        id_full = str(p.get("id_doc", "")).strip().upper()
+        if cod:
+            mapa_codigo_a_proy[cod] = p.to_dict()
+        if id_full:
+            mapa_codigo_a_proy[id_full] = p.to_dict()
+
+    agrupado_por_doc = {}
+    resultados_preview = []
+
+    for idx, row in df_eval_csv.iterrows():
+        cod_raw = row.get(col_codigo, "")
+        cod_norm = normalizar_codigo_match(cod_raw)
+        eval_autor = str(row.get(col_evaluador, "")).strip() if (col_evaluador and col_evaluador != "(Ninguna)") else "Evaluador Forms"
+
+        textos_campos = []
+        for c_dev in cols_devolucion:
+            val = row.get(c_dev, "")
+            if pd.notna(val) and str(val).strip():
+                if len(cols_devolucion) > 1:
+                    textos_campos.append(f"**{c_dev}:** {str(val).strip()}")
+                else:
+                    textos_campos.append(str(val).strip())
+        texto_final_fila = "\n".join(textos_campos)
+
+        respuestas_raw = {
+            limpiar_clave_firestore(col): ("" if pd.isna(row.get(col)) else str(row.get(col)).strip())
+            for col in df_eval_csv.columns
+        }
+
+        proy_match = mapa_codigo_a_proy.get(cod_norm)
+        if proy_match:
+            doc_id = proy_match["id_doc"]
+            if doc_id not in agrupado_por_doc:
+                agrupado_por_doc[doc_id] = {
+                    "doc_id": doc_id,
+                    "codigo_corto": proy_match.get("codigo_corto", cod_norm),
+                    "titulo": proy_match.get("titulo", ""),
+                    "estado_anterior": proy_match.get("estado_evaluacion", "Pendiente"),
+                    "entradas": []
+                }
+            agrupado_por_doc[doc_id]["entradas"].append({
+                "autor": eval_autor,
+                "texto": texto_final_fila,
+                "respuestas_forms": respuestas_raw
+            })
+            resultados_preview.append({
+                "Fila CSV": idx + 1,
+                "Código Ingresado": str(cod_raw).strip(),
+                "Match": "✅ Encontrado",
+                "ID Proyecto": doc_id,
+                "Título Proyecto": proy_match.get("titulo", ""),
+                "Evaluador": eval_autor,
+                "Estado Nuevo": "Evaluado"
+            })
+        else:
+            resultados_preview.append({
+                "Fila CSV": idx + 1,
+                "Código Ingresado": str(cod_raw).strip(),
+                "Match": "❌ No coincide",
+                "ID Proyecto": "-",
+                "Título Proyecto": "Código no hallado en esta edición",
+                "Evaluador": eval_autor,
+                "Estado Nuevo": "-"
+            })
+
+    return agrupado_por_doc, pd.DataFrame(resultados_preview)
+
+def aplicar_match_evaluaciones_firestore(agrupado_por_doc):
+    batch = db.batch()
+    ops = 0
+    for doc_id, info in agrupado_por_doc.items():
+        doc_ref = db.collection("proyectos").document(doc_id)
+        partes_dev = []
+        respuestas_lista = []
+        for ent in info["entradas"]:
+            if ent["texto"]:
+                partes_dev.append(f"[{ent['autor']}]: {ent['texto']}")
+            respuestas_lista.append(ent["respuestas_forms"])
+
+        dev_consolidada = "\n\n".join(partes_dev) if partes_dev else "Evaluación recibida vía Forms."
+        batch.update(doc_ref, {
+            "devolucion": dev_consolidada,
+            "estado_evaluacion": "Evaluado",
+            "evaluacion_forms_respuestas": respuestas_lista
+        })
+        ops += 1
+        if ops % 400 == 0:
+            batch.commit()
+            batch = db.batch()
+
+    if ops % 400 != 0:
+        batch.commit()
+
+    st.cache_data.clear()
+    return ops
+
 def calcular_acreditacion_docentes_y_proyectos(df_proyectos, df_asist_edicion, req_caps, req_feria):
-    """
-    Genera dos DataFrames de acreditación:
-      1. Por Docente individual (DNI / Nombre)
-      2. Por Proyecto inscrito
-    """
     asist_validas = df_asist_edicion[df_asist_edicion["presente"] == True].copy() if not df_asist_edicion.empty else pd.DataFrame()
 
-    # Mapa auxiliar de metadatos del proyecto
     mapa_proy_meta = {}
     for _, p_row in df_proyectos.iterrows():
         mapa_proy_meta[p_row.get("id_doc")] = {
+            "codigo_corto": p_row.get("codigo_corto", ""),
             "titulo": p_row.get("titulo", ""),
             "escuela": p_row.get("escuela_estandarizada", ""),
             "docente_cargo": str(p_row.get("docente_cargo", "")).strip(),
@@ -566,10 +803,7 @@ def calcular_acreditacion_docentes_y_proyectos(df_proyectos, df_asist_edicion, r
             "docente_email": str(p_row.get("docente_email", "")).strip()
         }
 
-    # --- 1. Acreditación Individual por Docente (DNI) ---
-    docentes_index = {}  # clave: dni (si existe) o nombre normalizado
-
-    # Primero sembrar con todos los docentes titulares de los proyectos de la edición
+    docentes_index = {}
     for p_id, meta in mapa_proy_meta.items():
         dni = meta["docente_dni"]
         nombre = meta["docente_cargo"] or meta["docente_email"] or "Sin Nombre"
@@ -578,23 +812,21 @@ def calcular_acreditacion_docentes_y_proyectos(df_proyectos, df_asist_edicion, r
             docentes_index[clave] = {
                 "DNI": dni if dni else "No informado",
                 "Docente": nombre,
-                "Proyectos Asociados": set([p_id]),
+                "Proyectos Asociados": set([meta["codigo_corto"] or p_id]),
                 "Escuelas": set([meta["escuela"]]),
                 "caps_set": set(),
                 "feria_set": set()
             }
         else:
-            docentes_index[clave]["Proyectos Asociados"].add(p_id)
+            docentes_index[clave]["Proyectos Asociados"].add(meta["codigo_corto"] or p_id)
             docentes_index[clave]["Escuelas"].add(meta["escuela"])
 
-    # Luego procesar todas las asistencias válidas de la edición
     if not asist_validas.empty:
         for _, a_row in asist_validas.iterrows():
             p_id = a_row.get("proyecto_id", "")
             meta = mapa_proy_meta.get(p_id, {})
             dni_asist = limpiar_dni(a_row.get("docente_dni", ""))
             if not dni_asist:
-                # Intentar extraer DNI si venía embebido en el texto legado
                 m = re.search(r'DNI:\s*(\d+)', str(a_row.get("docente", "")))
                 dni_asist = m.group(1) if m else meta.get("docente_dni", "")
 
@@ -603,18 +835,19 @@ def calcular_acreditacion_docentes_y_proyectos(df_proyectos, df_asist_edicion, r
                 nombre_asist = re.sub(r'\s*-?\s*DNI:.*', '', str(a_row.get("docente", ""))).strip() or meta.get("docente_cargo", "Sin Nombre")
 
             clave = dni_asist if dni_asist else f"NOM_{nombre_asist.lower()}"
+            etiqueta_p = meta.get("codigo_corto") or p_id
             if clave not in docentes_index:
                 docentes_index[clave] = {
                     "DNI": dni_asist if dni_asist else "No informado",
                     "Docente": nombre_asist,
-                    "Proyectos Asociados": set([p_id]) if p_id else set(),
+                    "Proyectos Asociados": set([etiqueta_p]) if etiqueta_p else set(),
                     "Escuelas": set([meta.get("escuela", "")]) if meta.get("escuela") else set(),
                     "caps_set": set(),
                     "feria_set": set()
                 }
             else:
-                if p_id:
-                    docentes_index[clave]["Proyectos Asociados"].add(p_id)
+                if etiqueta_p:
+                    docentes_index[clave]["Proyectos Asociados"].add(etiqueta_p)
                 if meta.get("escuela"):
                     docentes_index[clave]["Escuelas"].add(meta.get("escuela"))
 
@@ -640,7 +873,6 @@ def calcular_acreditacion_docentes_y_proyectos(df_proyectos, df_asist_edicion, r
         })
     df_cert_docentes = pd.DataFrame(filas_docentes)
 
-    # --- 2. Acreditación por Proyecto ---
     filas_proyectos = []
     for _, p_row in df_proyectos.iterrows():
         p_id = p_row.get("id_doc")
@@ -654,7 +886,8 @@ def calcular_acreditacion_docentes_y_proyectos(df_proyectos, df_asist_edicion, r
             docente_display += f" (DNI: {p_row.get('docente_dni')})"
 
         filas_proyectos.append({
-            "ID Proyecto": p_id,
+            "Código": p_row.get("codigo_corto", p_id),
+            "ID Interno": p_id,
             "Título": p_row.get("titulo"),
             "Escuela": p_row.get("escuela_estandarizada"),
             "Docente Titular": docente_display,
@@ -665,6 +898,110 @@ def calcular_acreditacion_docentes_y_proyectos(df_proyectos, df_asist_edicion, r
     df_cert_proyectos = pd.DataFrame(filas_proyectos)
 
     return df_cert_docentes, df_cert_proyectos
+
+def renderizar_ficha_proyecto_integrada(p, rol_usuario):
+    """
+    Renderiza una ficha visual limpia e integrada dentro del diseño,
+    adaptada a los permisos de cada rol.
+    """
+    cod_c = p.get('codigo_corto', p.get('id_doc'))
+    est_ev = p.get('estado_evaluacion', 'Pendiente')
+    nivel_p = p.get('nivel_agrupado', 'N/A')
+    mod_p = p.get('modalidad', 'Común / Sin Especificar')
+
+    clase_est = "badge-est-ok" if est_ev == "Evaluado" else ("badge-est-asig" if est_ev == "Asignado" else "badge-est-pend")
+
+    # Cabecera visual integrada con badges
+    st.markdown(
+        f"""
+        <div>
+            <span class="ficha-badge badge-cod">🔑 Código: {cod_c}</span>
+            <span class="ficha-badge badge-niv">🎓 {nivel_p}</span>
+            <span class="ficha-badge badge-mod">🧭 Modalidad: {mod_p}</span>
+            <span class="ficha-badge {clase_est}">● {est_ev}</span>
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+
+    # Organización por pestañas internas limpias
+    if rol_usuario == "admin":
+        t_sintesis, t_inst, t_form, t_eval = st.tabs([
+            "📄 Síntesis y Materiales",
+            "🏫 Escuela y Equipo",
+            "📋 Datos de Inscripción",
+            "💬 Devolución Pedagógica"
+        ])
+    else:
+        # Referente y Evaluador no ven pestaña administrativa interna ni crudos innecesarios
+        t_sintesis, t_inst, t_form = st.tabs([
+            "📄 Síntesis y Materiales",
+            "🏫 Escuela y Docente",
+            "📋 Datos de Inscripción"
+        ])
+        t_eval = None
+
+    with t_sintesis:
+        st.markdown("**Resumen del Proyecto:**")
+        st.info(p.get('resumen') or "Sin resumen cargado.")
+
+        c_links1, c_links2, c_links3 = st.columns(3)
+        with c_links1:
+            if p.get('drive_pdf'):
+                st.link_button("📄 Abrir Documento PDF", p.get('drive_pdf'), use_container_width=True)
+            else:
+                st.caption("Sin PDF adjunto")
+        with c_links2:
+            if p.get('youtube_url'):
+                st.link_button("🎬 Ver Video en YouTube", p.get('youtube_url'), use_container_width=True)
+            else:
+                st.caption("Sin video adjunto")
+        with c_links3:
+            st.caption(f"ID Interno: `{p.get('id_doc')}`")
+
+    with t_inst:
+        col_i1, col_i2 = st.columns(2)
+        with col_i1:
+            st.markdown(f"**Establecimiento:** {p.get('escuela_estandarizada', 'N/A')}")
+            st.markdown(f"**Nivel Original:** {p.get('nivel_raw', nivel_p)}")
+            st.markdown(f"**Modalidad:** {mod_p}")
+            st.markdown(f"**Distrito Escolar:** {p.get('distrito') or 'N/A'}  |  **CUE:** {p.get('cue') or 'N/A'}")
+        with col_i2:
+            docente_txt = p.get('docente_cargo') or p.get('docente_email') or 'N/A'
+            st.markdown(f"**Docente a Cargo:** {docente_txt}")
+            st.markdown(f"**DNI Docente:** {p.get('docente_dni') or 'N/A'}")
+            st.markdown(f"**Email Docente:** {p.get('docente_email') or 'N/A'}")
+            if rol_usuario in ["admin", "evaluador"]:
+                evals = normalizar_lista(p.get('evaluadores_asignados'))
+                st.markdown(f"**Evaluadores Asignados:** {', '.join(evals) if evals else '⚠️ Sin Asignar'}")
+
+    with t_form:
+        resp_form = p.get('formulario_respuestas_completas')
+        if isinstance(resp_form, dict) and resp_form:
+            filtro_campo = st.text_input(
+                "Filtrar pregunta o dato dentro de esta ficha:",
+                key=f"f_resp_{rol_usuario}_{p.get('id_doc')}"
+            )
+            filas_form = [
+                {"Campo / Pregunta": k, "Respuesta": v}
+                for k, v in resp_form.items()
+                if str(v).strip() and (
+                    not filtro_campo or filtro_campo.lower() in str(k).lower() or filtro_campo.lower() in str(v).lower()
+                )
+            ]
+            if filas_form:
+                st.dataframe(pd.DataFrame(filas_form), use_container_width=True, hide_index=True, height=260)
+            else:
+                st.caption("No se encontraron campos con ese filtro.")
+        else:
+            st.caption("No hay respuestas extendidas registradas para este proyecto.")
+
+    if t_eval is not None:
+        with t_eval:
+            if p.get('devolucion'):
+                st.success(p.get('devolucion'))
+            else:
+                st.info("Este proyecto aún no tiene devolución pedagógica registrada.")
 
 # ---------------------------------------------------------
 # 3. AUTENTICACIÓN Y AUTORREGISTRO
@@ -752,20 +1089,25 @@ if st.sidebar.button("Cerrar Sesión"):
     st.session_state["logged_in"] = False
     st.rerun()
 
-# --- VISTAS SEGÚN PERFIL Y ROL ---
+# ---------------------------------------------------------
+# 5. VISTAS SEGÚN PERFIL Y ROL (ADMIN / REFERENTE / EVALUADOR)
+# ---------------------------------------------------------
 
-# 1. PERFIL: ADMIN Y REFERENTE
-if rol in ["admin", "referente"]:
-    st.title(f"📊 Feria de Ciencias ({anio_edicion_actual}) - Panel {rol.capitalize()}")
+# =========================================================
+# PERFIL 1: ADMINISTRADOR (ACCESO COMPLETO)
+# =========================================================
+if rol == "admin":
+    st.title(f"📊 Feria de Ciencias ({anio_edicion_actual}) - Panel Administrador")
     df_all_proyectos = obtener_proyectos_cached()
     df_proyectos = df_all_proyectos[df_all_proyectos["anio_edicion"] == anio_edicion_actual] if not df_all_proyectos.empty else pd.DataFrame()
     df_users_all = obtener_usuarios_cached()
+    df_alertas_edicion = extraer_alertas_inscripcion(df_proyectos)
 
-    # --- TABLERO DE INDICADORES GENERALES DE LA EDICIÓN ---
+    # Tablero de Indicadores Generales (Admin)
     total_proys = len(df_proyectos)
     asignados_proys = len(df_proyectos[df_proyectos["evaluadores_asignados"].apply(lambda x: len(normalizar_lista(x)) > 0)]) if total_proys > 0 else 0
     evaluados_proys = len(df_proyectos[df_proyectos["estado_evaluacion"] == "Evaluado"]) if (total_proys > 0 and "estado_evaluacion" in df_proyectos.columns) else 0
-    evals_activos = len(df_users_all[(df_users_all["rol"] == "evaluador") & (df_users_all["estado_cuenta"] == "Activo")]) if not df_users_all.empty else 0
+    alertas_cnt = len(df_alertas_edicion)
 
     pct_asig = round((asignados_proys / total_proys) * 100) if total_proys > 0 else 0
     pct_eval = round((evaluados_proys / total_proys) * 100) if total_proys > 0 else 0
@@ -773,54 +1115,61 @@ if rol in ["admin", "referente"]:
     m1, m2, m3, m4 = st.columns(4)
     m1.metric(f"Proyectos ({anio_edicion_actual})", total_proys)
     m2.metric("Con Equipo Asignado", f"{asignados_proys} ({pct_asig}%)")
-    m3.metric("Con Devolución Cargada", f"{evaluados_proys} ({pct_eval}%)")
-    m4.metric("Evaluadores Activos", evals_activos)
+    m3.metric("Evaluados (Forms / App)", f"{evaluados_proys} ({pct_eval}%)")
+    m4.metric("Alertas Estudiantes / Cuidados", alertas_cnt)
 
     if total_proys > 0:
-        with st.expander("📈 Ver avance desglosado por Nivel Educativo"):
-            resumen_niveles = []
-            for niv in ["INICIAL", "PRIMARIA", "SECUNDARIA / SUPERIOR", "OTRO"]:
-                sub_n = df_proyectos[df_proyectos["nivel_agrupado"] == niv]
-                if not sub_n.empty:
+        with st.expander("📈 Ver avance desglosado por Nivel Educativo y Modalidad"):
+            c_des1, c_des2 = st.columns(2)
+            with c_des1:
+                resumen_niveles = []
+                for niv in sorted(df_proyectos["nivel_agrupado"].unique()):
+                    sub_n = df_proyectos[df_proyectos["nivel_agrupado"] == niv]
                     asig_n = len(sub_n[sub_n["evaluadores_asignados"].apply(lambda x: len(normalizar_lista(x)) > 0)])
                     eval_n = len(sub_n[sub_n["estado_evaluacion"] == "Evaluado"]) if "estado_evaluacion" in sub_n.columns else 0
                     resumen_niveles.append({
                         "Nivel": niv,
-                        "Total Proyectos": len(sub_n),
+                        "Proyectos": len(sub_n),
                         "Asignados": asig_n,
-                        "Evaluados": eval_n,
-                        "Pendientes de Evaluación": len(sub_n) - eval_n
+                        "Evaluados": eval_n
                     })
-            if resumen_niveles:
                 st.dataframe(pd.DataFrame(resumen_niveles), use_container_width=True, hide_index=True)
+            with c_des2:
+                resumen_mods = []
+                for mod in sorted(df_proyectos["modalidad"].unique()):
+                    sub_m = df_proyectos[df_proyectos["modalidad"] == mod]
+                    eval_m = len(sub_m[sub_m["estado_evaluacion"] == "Evaluado"]) if "estado_evaluacion" in sub_m.columns else 0
+                    resumen_mods.append({
+                        "Modalidad": mod,
+                        "Proyectos": len(sub_m),
+                        "Evaluados": eval_m
+                    })
+                st.dataframe(pd.DataFrame(resumen_mods), use_container_width=True, hide_index=True)
 
     st.divider()
 
-    if rol == "admin":
-        tabs_list = [
-            "📤 Cargar CSV Forms", 
-            "📌 Fichas de Proyectos", 
-            "🎟️ Asistencia y Certificados", 
-            "👥 Asignación y Duplas", 
-            "📊 Reportes Personalizados",
-            "🏅 Ficha Evaluadores & Historial",
-            "👤 Solicitudes & Usuarios"
-        ]
-    else:
-        tabs_list = [
-            "📌 Fichas de Proyectos", 
-            "🎟️ Asistencia y Certificados", 
-            "📊 Reportes Personalizados"
-        ]
-        
-    tabs = st.tabs(tabs_list)
-    tab_idx = 0
+    tabs = st.tabs([
+        "📤 Cargar Proyectos / Evaluaciones", 
+        "📌 Fichas de Proyectos", 
+        "🚨 Alertas y Cuidados (Estudiantes)",
+        "🎟️ Asistencia y Certificados", 
+        "👥 Asignación y Duplas", 
+        "📊 Reportes Personalizados",
+        "🏅 Ficha Evaluadores & Historial",
+        "👤 Solicitudes & Usuarios"
+    ])
 
-    # --- TAB EXCLUSIVA ADMIN: CARGA CSV CON PREVISUALIZACIÓN SEGURA ---
-    if rol == "admin":
-        with tabs[tab_idx]:
-            st.subheader(f"Carga Masiva de Respuestas de Forms - Edición {anio_edicion_actual}")
-            archivo_subido = st.file_uploader("Seleccionar archivo CSV o Excel", type=["csv", "xlsx"])
+    # --- TAB 0: CARGA MASIVA DE PROYECTOS Y MATCH DE EVALUACIONES FORMS ---
+    with tabs[0]:
+        subtab_proys, subtab_evals = st.tabs([
+            "1️⃣ Cargar Proyectos Inscriptos (Forms Inscripción)",
+            "2️⃣ Importar Evaluaciones por Código (Forms Evaluadores)"
+        ])
+
+        with subtab_proys:
+            st.subheader(f"Carga Masiva de Proyectos Inscriptos - Edición {anio_edicion_actual}")
+            st.caption(f"Cada proyecto recibirá automáticamente un código corto único (ej: `F{anio_edicion_actual[-2:]}-001`) para identificarlo en los formularios de evaluación.")
+            archivo_subido = st.file_uploader("Seleccionar archivo CSV o Excel de Proyectos", type=["csv", "xlsx"], key="up_proyectos")
             if archivo_subido is not None:
                 try:
                     df_raw = pd.read_csv(archivo_subido) if archivo_subido.name.endswith('.csv') else pd.read_excel(archivo_subido)
@@ -837,16 +1186,17 @@ if rol in ["admin", "referente"]:
 
                     df_preview = pd.DataFrame([
                         {
-                            "ID Generado": r["doc_id"],
+                            "Código Corto": r["codigo_corto"],
                             "Estado en DB": "🔄 Ya existe" if r["existe"] else "🆕 Nuevo",
                             "Título": r["base_data"]["titulo"],
                             "Nivel": r["base_data"]["nivel_agrupado"],
+                            "Modalidad": r["base_data"]["modalidad"],
                             "Escuela": r["base_data"]["escuela_estandarizada"],
                             "Docente": r["base_data"]["docente_cargo"]
                         }
                         for r in registros_prep
                     ])
-                    st.dataframe(df_preview.head(15), use_container_width=True)
+                    st.dataframe(df_preview.head(15), use_container_width=True, hide_index=True)
 
                     opciones_modo = {
                         "solo_nuevos": "➕ Agregar solo proyectos nuevos (ignorar los ya existentes)",
@@ -866,72 +1216,179 @@ if rol in ["admin", "referente"]:
                             f"Confirmo que deseo reiniciar los {existentes_cnt} proyectos existentes y perder sus evaluaciones previas."
                         )
 
-                    if st.button(f"🚀 Ejecutar Importación ({anio_edicion_actual})", type="primary", disabled=not confirmar_sobrescritura):
+                    if st.button(f"🚀 Ejecutar Importación de Proyectos ({anio_edicion_actual})", type="primary", disabled=not confirmar_sobrescritura):
                         with st.spinner("Importando proyectos en lotes seguros..."):
                             ins, upd = ejecutar_importacion_csv(registros_prep, modo_sel)
                             st.toast(f"✅ Importación finalizada: {ins} nuevos, {upd} actualizados.", icon="🎉")
                             st.rerun()
                 except Exception as e:
                     st.error(f"Error al procesar el archivo: {e}")
-        tab_idx += 1
 
-    # --- TAB FICHAS DE PROYECTOS (ADMIN Y REFERENTE) ---
-    with tabs[tab_idx]:
+        with subtab_evals:
+            st.subheader(f"Cruzar Evaluaciones del Forms Externo - Edición {anio_edicion_actual}")
+            st.markdown(
+                f"Subí el Excel/CSV descargado del Google Forms de evaluadores. El sistema cruzará cada fila usando el **Código del Proyecto** (ej: `F{anio_edicion_actual[-2:]}-001`) y pasará el proyecto a estado **Evaluado**."
+            )
+
+            if df_proyectos.empty:
+                st.warning(f"Primero debés cargar los proyectos de la edición {anio_edicion_actual} para poder hacer el cruce.")
+            else:
+                archivo_evals = st.file_uploader("Seleccionar CSV o Excel de Respuestas de Evaluadores", type=["csv", "xlsx"], key="up_evals_forms")
+                if archivo_evals is not None:
+                    try:
+                        df_ev_raw = pd.read_csv(archivo_evals) if archivo_evals.name.endswith('.csv') else pd.read_excel(archivo_evals)
+                        st.write(f"📄 **Respuestas leídas:** {len(df_ev_raw)} filas.")
+                        columnas_csv = list(df_ev_raw.columns)
+
+                        idx_cod_default = next((i for i, c in enumerate(columnas_csv) if any(k in str(c).lower() for k in ["código", "codigo", "id"])), 0)
+                        idx_eval_default = next((i + 1 for i, c in enumerate(columnas_csv) if any(k in str(c).lower() for k in ["evaluador", "correo", "email", "nombre"])), 0)
+                        cols_dev_default = [c for c in columnas_csv if any(k in str(c).lower() for k in ["devolución", "devolucion", "observacion", "observación", "retroalimentacion", "comentario"])]
+                        if not cols_dev_default and len(columnas_csv) > 1:
+                            cols_dev_default = [columnas_csv[-1]]
+
+                        c_map1, c_map2 = st.columns(2)
+                        with c_map1:
+                            col_codigo_sel = st.selectbox(
+                                "Columna con el Código del Proyecto (ej: F26-001):",
+                                options=columnas_csv,
+                                index=idx_cod_default
+                            )
+                        with c_map2:
+                            col_eval_sel = st.selectbox(
+                                "Columna con Nombre o Email del Evaluador (opcional):",
+                                options=["(Ninguna)"] + columnas_csv,
+                                index=idx_eval_default
+                            )
+
+                        cols_dev_sel = st.multiselect(
+                            "Columna(s) que conforman la Devolución Pedagógica:",
+                            options=columnas_csv,
+                            default=cols_dev_default
+                        )
+
+                        if col_codigo_sel and cols_dev_sel:
+                            agrupado_match, df_prev_match = procesar_match_evaluaciones_forms(
+                                df_ev_raw, col_codigo_sel, cols_dev_sel, col_eval_sel, df_proyectos
+                            )
+
+                            ok_cnt = len(agrupado_match)
+                            sin_match_cnt = len(df_prev_match[df_prev_match["Match"] == "❌ No coincide"])
+
+                            st.info(f"🔍 **Resultado del cruce:** ✅ **{ok_cnt}** proyectos únicos listos para pasar a **Evaluado** | ❌ **{sin_match_cnt}** filas sin coincidencia.")
+                            st.dataframe(df_prev_match, use_container_width=True, hide_index=True)
+
+                            if ok_cnt > 0:
+                                if st.button(f"✅ Confirmar Match y Marcar {ok_cnt} Proyectos como Evaluados", type="primary"):
+                                    with st.spinner("Actualizando estados y devoluciones en Firebase..."):
+                                        actualizados = aplicar_match_evaluaciones_firestore(agrupado_match)
+                                        st.toast(f"🎉 ¡{actualizados} proyectos actualizados a EVALUADO!", icon="✅")
+                                        st.rerun()
+                        else:
+                            st.warning("Seleccioná la columna de código y al menos una columna de devolución.")
+                    except Exception as e:
+                        st.error(f"Error al leer el archivo de evaluaciones: {e}")
+
+    # --- TAB 1: FICHAS DE PROYECTOS INTEGRADAS (ADMIN) ---
+    with tabs[1]:
         st.subheader(f"Fichas de Proyectos ({anio_edicion_actual})")
         if not df_proyectos.empty:
-            col_f1, col_f2, col_f3 = st.columns(3)
+            col_f1, col_f2, col_f3, col_f4, col_f5 = st.columns([1, 1, 1, 1, 1.2])
             with col_f1:
-                filtro_grupo_nivel = st.selectbox("Nivel Educativo Agrupado", ["TODOS", "INICIAL", "PRIMARIA", "SECUNDARIA / SUPERIOR"])
+                niveles_opts = ["TODOS"] + sorted(df_proyectos['nivel_agrupado'].unique().tolist())
+                filtro_grupo_nivel = st.selectbox("Nivel Educativo", niveles_opts, key="adm_f_niv")
             with col_f2:
-                escuelas_opts = ["TODAS"] + list(df_proyectos['escuela_estandarizada'].unique())
-                filtro_escuela = st.selectbox("Escuela Estandarizada", escuelas_opts)
+                modalidades_opts = ["TODAS"] + sorted(df_proyectos['modalidad'].unique().tolist())
+                filtro_modalidad = st.selectbox("Modalidad", modalidades_opts, key="adm_f_mod")
             with col_f3:
-                busqueda_txt = st.text_input("Buscar por título o ID")
+                escuelas_opts = ["TODAS"] + sorted(df_proyectos['escuela_estandarizada'].unique().tolist())
+                filtro_escuela = st.selectbox("Escuela", escuelas_opts, key="adm_f_esc")
+            with col_f4:
+                filtro_estado = st.selectbox("Estado", ["TODOS", "Pendiente", "Asignado", "Evaluado"], key="adm_f_est")
+            with col_f5:
+                busqueda_txt = st.text_input("Buscar por código o título", key="adm_f_busq")
 
             df_cards = df_proyectos.copy()
             if filtro_grupo_nivel != "TODOS":
                 df_cards = df_cards[df_cards['nivel_agrupado'] == filtro_grupo_nivel]
+            if filtro_modalidad != "TODAS":
+                df_cards = df_cards[df_cards['modalidad'] == filtro_modalidad]
             if filtro_escuela != "TODAS":
                 df_cards = df_cards[df_cards['escuela_estandarizada'] == filtro_escuela]
+            if filtro_estado != "TODOS" and "estado_evaluacion" in df_cards.columns:
+                df_cards = df_cards[df_cards['estado_evaluacion'] == filtro_estado]
             if busqueda_txt:
-                df_cards = df_cards[df_cards['titulo'].astype(str).str.contains(busqueda_txt, case=False, na=False) | df_cards['id_doc'].astype(str).str.contains(busqueda_txt, case=False, na=False)]
+                df_cards = df_cards[
+                    df_cards['titulo'].astype(str).str.contains(busqueda_txt, case=False, na=False) |
+                    df_cards['codigo_corto'].astype(str).str.contains(busqueda_txt, case=False, na=False) |
+                    df_cards['id_doc'].astype(str).str.contains(busqueda_txt, case=False, na=False)
+                ]
 
-            st.write(f"Mostrando **{len(df_cards)}** proyectos de la edición {anio_edicion_actual}")
-            st.divider()
+            st.caption(f"Mostrando **{len(df_cards)}** de {len(df_proyectos)} proyectos de la edición {anio_edicion_actual}")
 
             for idx, p in df_cards.iterrows():
-                with st.expander(f"🏷️ [{p.get('id_doc')}] {p.get('titulo', 'Sin Título')} | Nivel: {p.get('nivel_agrupado', 'N/A')}"):
-                    evals = normalizar_lista(p.get('evaluadores_asignados'))
-                    c1, c2 = st.columns(2)
-                    with c1:
-                        st.markdown(f"**Escuela:** {p.get('escuela_estandarizada', 'N/A')}")
-                        st.markdown(f"**Distrito Escolar:** {p.get('distrito', 'N/A')} | **CUE:** {p.get('cue', 'N/A')}")
-                        docente_txt = p.get('docente_cargo', '') if p.get('docente_cargo') else p.get('docente_email', 'N/A')
-                        st.markdown(f"**Docente a Cargo:** {docente_txt} (DNI: {p.get('docente_dni', 'N/A')})")
-                    with c2:
-                        st.markdown(f"**Evaluadores Asignados:** {', '.join(evals) if evals else '⚠️ Sin Asignar'}")
-                        st.markdown(f"**Estado:** {p.get('estado_evaluacion', 'Pendiente')}")
-                    
-                    st.markdown("**Resumen:**")
-                    st.info(p.get('resumen', 'Sin resumen cargado.'))
-                    
-                    r1, r2 = st.columns(2)
-                    if p.get('drive_pdf'): r1.markdown(f"📄 [Ver PDF]({p.get('drive_pdf')})")
-                    if p.get('youtube_url'): r2.markdown(f"🎬 [Ver Video]({p.get('youtube_url')})")
-                    
-                    if p.get('formulario_respuestas_completas'):
-                        with st.popover("📋 Ver todas las respuestas del formulario"):
-                            st.json(p.get('formulario_respuestas_completas'))
-
-                    if rol == "admin" and p.get('devolucion'):
-                        st.markdown("**Devolución Cualitativa:**")
-                        st.success(p.get('devolucion'))
+                cod_c = p.get('codigo_corto', p.get('id_doc'))
+                est_ev = p.get('estado_evaluacion', 'Pendiente')
+                icono_est = "✅" if est_ev == "Evaluado" else ("🟡" if est_ev == "Asignado" else "⚪")
+                with st.expander(f"{icono_est} [{cod_c}] {p.get('titulo', 'Sin Título')}  —  {p.get('nivel_agrupado', 'N/A')} | {p.get('modalidad', '')}"):
+                    renderizar_ficha_proyecto_integrada(p, rol_usuario="admin")
         else:
             st.info(f"No hay proyectos cargados para la edición {anio_edicion_actual}.")
-    tab_idx += 1
 
-    # --- TAB ASISTENCIA (ADMIN Y REFERENTE) ---
-    with tabs[tab_idx]:
+    # --- TAB 2: CONSOLIDADO DE ALERTAS ALIMENTICIAS / SALUD / OBSERVACIONES (ADMIN) ---
+    with tabs[2]:
+        st.subheader(f"🚨 Consolidado de Cuidados, Alimentación y Observaciones ({anio_edicion_actual})")
+        st.markdown(
+            "Detección automática sobre todas las respuestas de inscripción de estudiantes y delegaciones con **restricciones alimenticias (celiaquía, alergias, viandas)**, **condiciones de salud/accesibilidad** u **observaciones importantes**."
+        )
+
+        if not df_alertas_edicion.empty:
+            c_al1, c_al2, c_al3 = st.columns(3)
+            alim_cnt = len(df_alertas_edicion[df_alertas_edicion["Categoría"].str.contains("Alimentación")])
+            salud_cnt = len(df_alertas_edicion[df_alertas_edicion["Categoría"].str.contains("Salud")])
+            obs_cnt = len(df_alertas_edicion[df_alertas_edicion["Categoría"].str.contains("Observación")])
+
+            c_al1.metric("🍽️ Alimentación / Alergias", alim_cnt)
+            c_al2.metric("🏥 Salud / Accesibilidad", salud_cnt)
+            c_al3.metric("📌 Otras Observaciones", obs_cnt)
+
+            st.divider()
+
+            col_fa1, col_fa2, col_fa3 = st.columns([1, 1, 1.2])
+            with col_fa1:
+                cat_opts = ["TODAS"] + sorted(df_alertas_edicion["Categoría"].unique().tolist())
+                filtro_cat_al = st.selectbox("Filtrar por Categoría:", cat_opts)
+            with col_fa2:
+                niv_al_opts = ["TODOS"] + sorted(df_alertas_edicion["Nivel"].unique().tolist())
+                filtro_niv_al = st.selectbox("Filtrar por Nivel:", niv_al_opts)
+            with col_fa3:
+                busq_al = st.text_input("Buscar palabra clave (ej: celíaco, alergia, TACC, escuela):")
+
+            df_al_view = df_alertas_edicion.copy()
+            if filtro_cat_al != "TODAS":
+                df_al_view = df_al_view[df_al_view["Categoría"] == filtro_cat_al]
+            if filtro_niv_al != "TODOS":
+                df_al_view = df_al_view[df_al_view["Nivel"] == filtro_niv_al]
+            if busq_al:
+                mask_al = df_al_view.apply(lambda r: busq_al.lower() in " ".join(r.astype(str)).lower(), axis=1)
+                df_al_view = df_al_view[mask_al]
+
+            st.dataframe(df_al_view, use_container_width=True, hide_index=True)
+
+            output_al = io.BytesIO()
+            with pd.ExcelWriter(output_al, engine='xlsxwriter') as writer_al:
+                df_al_view.to_excel(writer_al, sheet_name='Alertas_Estudiantes', index=False)
+
+            st.download_button(
+                label=f"📥 Descargar Consolidado de Alertas y Alimentación ({anio_edicion_actual}).xlsx",
+                data=output_al.getvalue(),
+                file_name=f"Consolidado_Alertas_Estudiantes_{anio_edicion_actual}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            )
+        else:
+            st.success(f"No se detectaron alertas alimenticias, de salud ni observaciones especiales en los formularios de la edición {anio_edicion_actual}.")
+
+    # --- TAB 3: ASISTENCIA Y CERTIFICADOS (ADMIN) ---
+    with tabs[3]:
         st.subheader(f"Registro de Asistencia y Acreditación de Puntaje ({anio_edicion_actual})")
         config_edicion = obtener_config_edicion(anio_edicion_actual)
 
@@ -941,17 +1398,17 @@ if rol in ["admin", "referente"]:
             mapa_proyectos = {}
             
             for idx, p in df_proyectos.iterrows():
-                p_id = str(p.get("id_doc", ""))
+                cod_c = str(p.get("codigo_corto", p.get("id_doc", "")))
                 p_tit = str(p.get("titulo", "Sin Título"))
                 p_doc = str(p.get("docente_cargo", "")) if str(p.get("docente_cargo", "")).strip() else str(p.get("docente_email", ""))
                 p_dni = str(p.get("docente_dni", ""))
                 
-                label = f"{p_id} | {p_tit[:40]}... | Docente: {p_doc} (DNI: {p_dni})"
+                label = f"{cod_c} | {p_tit[:40]}... | Docente: {p_doc} (DNI: {p_dni})"
                 opciones_busqueda.append(label)
                 mapa_proyectos[label] = p
                 
             seleccion_label = st.selectbox(
-                f"Buscar Proyecto ({anio_edicion_actual}) por Nombre, ID o DNI de Docente:",
+                f"Buscar Proyecto ({anio_edicion_actual}) por Código, Nombre o DNI de Docente:",
                 options=opciones_busqueda
             )
             proyecto_sel = mapa_proyectos[seleccion_label]
@@ -963,7 +1420,7 @@ if rol in ["admin", "referente"]:
                 st.markdown("##### 🎟️ Registrar Asistencia Puntual")
                 doc_nombre_default = str(proyecto_sel.get('docente_cargo') or proyecto_sel.get('docente_email') or "").strip()
                 doc_dni_default = limpiar_dni(proyecto_sel.get('docente_dni', ''))
-                st.write(f"**Proyecto:** `{proyecto_sel.get('id_doc')}` - {proyecto_sel.get('titulo')}")
+                st.write(f"**Proyecto:** `{proyecto_sel.get('codigo_corto')}` - {proyecto_sel.get('titulo')}")
                 st.write(f"**Docente Inscrito:** {doc_nombre_default} (DNI: {doc_dni_default})")
                 
                 c_doc1, c_doc2 = st.columns([1.4, 1])
@@ -998,38 +1455,31 @@ if rol in ["admin", "referente"]:
             with col_cond:
                 st.markdown(f"##### 📜 Parámetros de Acreditación ({anio_edicion_actual})")
                 c_req1, c_req2 = st.columns(2)
-                es_disabled_ref = (rol != "admin")
-                
                 with c_req1:
                     req_capacitaciones = st.number_input(
                         "Capacitaciones obligatorias",
                         min_value=0,
                         max_value=5,
-                        value=config_edicion["req_capacitaciones"],
-                        disabled=es_disabled_ref
+                        value=config_edicion["req_capacitaciones"]
                     )
                 with c_req2:
                     req_instancias_feria = st.number_input(
                         "Instancias de Feria requeridas",
                         min_value=0,
                         max_value=5,
-                        value=config_edicion["req_instancias_feria"],
-                        disabled=es_disabled_ref
+                        value=config_edicion["req_instancias_feria"]
                     )
                     
-                if rol == "admin":
-                    if st.button(f"💾 Guardar Parámetros para Edición {anio_edicion_actual}"):
-                        guardar_config_edicion(anio_edicion_actual, req_capacitaciones, req_instancias_feria, user_email)
-                        st.toast(f"✅ Parámetros guardados para {anio_edicion_actual}", icon="⚙️")
-                        st.rerun()
-                else:
-                    st.caption("🔒 *Solo el Administrador puede modificar los parámetros de acreditación.*")
+                if st.button(f"💾 Guardar Parámetros para Edición {anio_edicion_actual}"):
+                    guardar_config_edicion(anio_edicion_actual, req_capacitaciones, req_instancias_feria, user_email)
+                    st.toast(f"✅ Parámetros guardados para {anio_edicion_actual}", icon="⚙️")
+                    st.rerun()
 
                 df_asist_all = obtener_asistencias_cached()
                 df_asist_edicion = df_asist_all[df_asist_all["anio_edicion"] == anio_edicion_actual] if not df_asist_all.empty else pd.DataFrame()
                 
                 if not df_asist_edicion.empty and "proyecto_id" in df_asist_edicion.columns:
-                    st.markdown(f"**Historial del Proyecto `{proyecto_sel.get('id_doc')}`:**")
+                    st.markdown(f"**Historial del Proyecto `{proyecto_sel.get('codigo_corto')}`:**")
                     asist_proy = df_asist_edicion[df_asist_edicion["proyecto_id"] == proyecto_sel.get('id_doc')]
                     if not asist_proy.empty:
                         cols_hist = [c for c in ["capacitacion", "docente", "presente", "fecha"] if c in asist_proy.columns]
@@ -1069,90 +1519,87 @@ if rol in ["admin", "referente"]:
                 file_name=f"Reporte_Certificacion_Puntaje_{anio_edicion_actual}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             )
-    tab_idx += 1
 
-    # --- TAB EXCLUSIVA ADMIN: ASIGNACIÓN Y DESASIGNACIÓN DE EVALUADORES ---
-    if rol == "admin":
-        with tabs[tab_idx]:
-            st.subheader(f"Asignación / Desasignación de Evaluadores ({anio_edicion_actual})")
-            st.markdown("#### ⚡ Asignación Automática Equilibrada")
-            col_a1, col_a2, col_a3, col_a4 = st.columns(4)
-            with col_a1:
-                modo_grupo = st.radio("Formato", ["Duplas (2)", "Triejas (3)"])
-                tamano = 2 if "Duplas" in modo_grupo else 3
-            with col_a2:
-                auto_nivel = st.selectbox("Nivel", ["INICIAL", "PRIMARIA", "SECUNDARIA / SUPERIOR"])
-            with col_a3:
-                auto_dia = st.selectbox("Día", ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"])
-            with col_a4:
-                alcance_asig = st.radio(
-                    "Proyectos a procesar",
-                    ["Solo sin asignar", "Reasignar todos del nivel"],
-                    index=0
+    # --- TAB 4: ASIGNACIÓN Y DUPLAS (ADMIN) ---
+    with tabs[4]:
+        st.subheader(f"Asignación / Desasignación de Evaluadores ({anio_edicion_actual})")
+        st.markdown("#### ⚡ Asignación Automática Equilibrada")
+        col_a1, col_a2, col_a3, col_a4 = st.columns(4)
+        with col_a1:
+            modo_grupo = st.radio("Formato", ["Duplas (2)", "Triejas (3)"])
+            tamano = 2 if "Duplas" in modo_grupo else 3
+        with col_a2:
+            auto_nivel = st.selectbox("Nivel", ["INICIAL", "PRIMARIA", "SECUNDARIA / SUPERIOR"])
+        with col_a3:
+            auto_dia = st.selectbox("Día", ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"])
+        with col_a4:
+            alcance_asig = st.radio(
+                "Proyectos a procesar",
+                ["Solo sin asignar", "Reasignar todos del nivel"],
+                index=0
+            )
+            solo_sin = (alcance_asig == "Solo sin asignar")
+
+        confirmar_reasig = True
+        if not solo_sin:
+            confirmar_reasig = st.checkbox(
+                f"⚠️ Confirmo que deseo sobrescribir las asignaciones existentes en {auto_nivel} ({anio_edicion_actual})."
+            )
+
+        if st.button("🎯 Generar y Asignar Equilibradamente", type="primary", disabled=not confirmar_reasig):
+            cant, msg = asignacion_automatica_equilibrada(tamano, auto_nivel, auto_dia, anio_edicion_actual, solo_sin_asignar=solo_sin)
+            if cant > 0:
+                st.toast(f"✅ {msg}", icon="🎯")
+                st.rerun()
+            else:
+                st.error(msg)
+
+        st.divider()
+        st.markdown("#### 🛠️ Asignación / Desasignación Manual por Proyecto")
+        if not df_proyectos.empty:
+            col_m1, col_m2 = st.columns(2)
+            with col_m1:
+                opciones_proy_manual = {f"[{r['codigo_corto']}] {r['titulo'][:50]}": r['id_doc'] for _, r in df_proyectos.iterrows()}
+                label_sel_m = st.selectbox("Seleccionar Proyecto", list(opciones_proy_manual.keys()), key="asig_manual")
+                proj_id_asig = opciones_proy_manual[label_sel_m]
+                p_selected = df_proyectos[df_proyectos['id_doc'] == proj_id_asig].iloc[0]
+                st.caption(f"Nivel: **{p_selected.get('nivel_agrupado')}** | Modalidad: **{p_selected.get('modalidad')}** | Escuela: **{p_selected.get('escuela_estandarizada')}**")
+            
+            with col_m2:
+                evaluadores_list = df_users_all[(df_users_all["rol"] == "evaluador") & (df_users_all["estado_cuenta"] == "Activo")]["email"].tolist() if not df_users_all.empty else []
+                evals_actuales = normalizar_lista(p_selected.get('evaluadores_asignados'))
+
+                evals_seleccionados = st.multiselect(
+                    "Evaluadores Asignados (Borre del cuadro para desasignar):", 
+                    options=evaluadores_list, 
+                    default=[e for e in evals_actuales if e in evaluadores_list]
                 )
-                solo_sin = (alcance_asig == "Solo sin asignar")
 
-            confirmar_reasig = True
-            if not solo_sin:
-                confirmar_reasig = st.checkbox(
-                    f"⚠️ Confirmo que deseo sobrescribir las asignaciones existentes en {auto_nivel} ({anio_edicion_actual})."
-                )
-
-            if st.button("🎯 Generar y Asignar Equilibradamente", type="primary", disabled=not confirmar_reasig):
-                cant, msg = asignacion_automatica_equilibrada(tamano, auto_nivel, auto_dia, anio_edicion_actual, solo_sin_asignar=solo_sin)
-                if cant > 0:
-                    st.toast(f"✅ {msg}", icon="🎯")
+            col_b1, col_b2 = st.columns(2)
+            with col_b1:
+                if st.button("💾 Guardar Cambios de Asignación"):
+                    asignar_evaluadores_manual(proj_id_asig, evals_seleccionados)
+                    st.toast("✅ Asignación actualizada", icon="💾")
                     st.rerun()
-                else:
-                    st.error(msg)
+            with col_b2:
+                if st.button("❌ Quitar Todos los Evaluadores de este Proyecto"):
+                    asignar_evaluadores_manual(proj_id_asig, [])
+                    st.toast("🚫 Proyecto desasignado por completo", icon="🧹")
+                    st.rerun()
 
-            st.divider()
-            st.markdown("#### 🛠️ Asignación / Desasignación Manual por Proyecto")
-            if not df_proyectos.empty:
-                col_m1, col_m2 = st.columns(2)
-                with col_m1:
-                    proj_id_asig = st.selectbox("Seleccionar Proyecto", df_proyectos['id_doc'].tolist(), key="asig_manual")
-                    p_selected = df_proyectos[df_proyectos['id_doc'] == proj_id_asig].iloc[0]
-                    st.caption(f"Nivel: **{p_selected.get('nivel_agrupado')}** | Escuela: **{p_selected.get('escuela_estandarizada')}**")
-                
-                with col_m2:
-                    evaluadores_list = df_users_all[(df_users_all["rol"] == "evaluador") & (df_users_all["estado_cuenta"] == "Activo")]["email"].tolist() if not df_users_all.empty else []
-                    evals_actuales = normalizar_lista(p_selected.get('evaluadores_asignados'))
-
-                    evals_seleccionados = st.multiselect(
-                        "Evaluadores Asignados (Borre del cuadro para desasignar):", 
-                        options=evaluadores_list, 
-                        default=[e for e in evals_actuales if e in evaluadores_list]
-                    )
-
-                col_b1, col_b2 = st.columns(2)
-                with col_b1:
-                    if st.button("💾 Guardar Cambios de Asignación"):
-                        asignar_evaluadores_manual(proj_id_asig, evals_seleccionados)
-                        st.toast("✅ Asignación actualizada", icon="💾")
-                        st.rerun()
-                with col_b2:
-                    if st.button("❌ Quitar Todos los Evaluadores de este Proyecto"):
-                        asignar_evaluadores_manual(proj_id_asig, [])
-                        st.toast("🚫 Proyecto desasignado por completo", icon="🧹")
-                        st.rerun()
-        tab_idx += 1
-
-    # --- TAB REPORTES PERSONALIZADOS ---
-    with tabs[tab_idx]:
+    # --- TAB 5: REPORTES PERSONALIZADOS (ADMIN) ---
+    with tabs[5]:
         st.subheader(f"Reportes Excel - Edición {anio_edicion_actual}")
         tipo_reporte = st.selectbox("Tipo de Reporte", [
             "Reporte Consolidado General",
             "Reporte por Nivel Educativo (Inicial / Primaria / Secundaria)",
+            "Reporte por Modalidad",
             "Reporte de Asignación de Evaluadores y Duplas",
             "Reporte de Asistencia a Capacitación o Día Específico"
         ])
         
         if not df_proyectos.empty:
             df_rep = df_proyectos.copy()
-            if rol == "referente" and "devolucion" in df_rep.columns:
-                df_rep = df_rep.drop(columns=["devolucion"])
-
             output = io.BytesIO()
             listo_descargar = True
             with pd.ExcelWriter(output, engine='xlsxwriter') as writer:
@@ -1162,8 +1609,13 @@ if rol in ["admin", "referente"]:
                     for n in ["INICIAL", "PRIMARIA", "SECUNDARIA / SUPERIOR"]:
                         sub_df = df_rep[df_rep['nivel_agrupado'] == n]
                         sub_df.to_excel(writer, sheet_name=n.replace(" / ", "_"), index=False)
+                elif tipo_reporte == "Reporte por Modalidad":
+                    for mod in df_rep['modalidad'].unique():
+                        sub_df = df_rep[df_rep['modalidad'] == mod]
+                        hoja = re.sub(r'[\\/*?:\[\]]', '_', str(mod))[:31] or "Modalidad"
+                        sub_df.to_excel(writer, sheet_name=hoja, index=False)
                 elif tipo_reporte == "Reporte de Asignación de Evaluadores y Duplas":
-                    cols_eval = ["id_doc", "titulo", "nivel_agrupado", "escuela_estandarizada", "evaluadores_asignados", "dia_evaluacion", "estado_evaluacion"]
+                    cols_eval = ["codigo_corto", "id_doc", "titulo", "nivel_agrupado", "modalidad", "escuela_estandarizada", "evaluadores_asignados", "dia_evaluacion", "estado_evaluacion"]
                     cols_exist = [c for c in cols_eval if c in df_rep.columns]
                     df_rep[cols_exist].to_excel(writer, sheet_name='Asignaciones', index=False)
                 elif tipo_reporte == "Reporte de Asistencia a Capacitación o Día Específico":
@@ -1188,151 +1640,276 @@ if rol in ["admin", "referente"]:
                     file_name=f"{tipo_reporte.replace(' ', '_')}_{anio_edicion_actual}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                 )
-    tab_idx += 1
 
-    # --- TAB EXCLUSIVA ADMIN: FICHA DE EVALUADORES Y DESASIGNACIÓN MASIVA ---
-    if rol == "admin":
-        with tabs[tab_idx]:
-            st.subheader("🏅 Ficha de Desempeño, Días, CV y Desasignaciones")
-            
-            if not df_users_all.empty:
-                df_evals = df_users_all[df_users_all["rol"] == "evaluador"]
-                if not df_evals.empty:
-                    # Tabla resumen de carga y avance de todos los evaluadores en la edición actual
-                    with st.expander(f"📊 Resumen Global de Carga de Evaluadores ({anio_edicion_actual})", expanded=True):
-                        resumen_evals = []
-                        for _, ev_row in df_evals.iterrows():
-                            em = ev_row["email"]
-                            proys_ev = df_proyectos[df_proyectos["evaluadores_asignados"].apply(lambda x: em in x)] if not df_proyectos.empty else pd.DataFrame()
-                            tot_ev = len(proys_ev)
-                            eval_done = len(proys_ev[proys_ev["estado_evaluacion"] == "Evaluado"]) if (tot_ev > 0 and "estado_evaluacion" in proys_ev.columns) else 0
-                            resumen_evals.append({
-                                "Evaluador": ev_row.get("nombre_completo", em),
-                                "Email": em,
-                                "Especialidad": ev_row.get("nivel_especialidad", "N/A"),
-                                "Días": ", ".join(ev_row.get("dias_disponibles", [])) if isinstance(ev_row.get("dias_disponibles"), list) else "",
-                                "Asignados": tot_ev,
-                                "Evaluados": eval_done,
-                                "Pendientes": tot_ev - eval_done
-                            })
-                        st.dataframe(pd.DataFrame(resumen_evals), use_container_width=True, hide_index=True)
+    # --- TAB 6: FICHA DE EVALUADORES (ADMIN) ---
+    with tabs[6]:
+        st.subheader("🏅 Ficha de Desempeño, Días, CV y Desasignaciones")
+        if not df_users_all.empty:
+            df_evals = df_users_all[df_users_all["rol"] == "evaluador"]
+            if not df_evals.empty:
+                with st.expander(f"📊 Resumen Global de Carga de Evaluadores ({anio_edicion_actual})", expanded=True):
+                    resumen_evals = []
+                    for _, ev_row in df_evals.iterrows():
+                        em = ev_row["email"]
+                        proys_ev = df_proyectos[df_proyectos["evaluadores_asignados"].apply(lambda x: em in x)] if not df_proyectos.empty else pd.DataFrame()
+                        tot_ev = len(proys_ev)
+                        eval_done = len(proys_ev[proys_ev["estado_evaluacion"] == "Evaluado"]) if (tot_ev > 0 and "estado_evaluacion" in proys_ev.columns) else 0
+                        resumen_evals.append({
+                            "Evaluador": ev_row.get("nombre_completo", em),
+                            "Email": em,
+                            "Especialidad": ev_row.get("nivel_especialidad", "N/A"),
+                            "Días": ", ".join(ev_row.get("dias_disponibles", [])) if isinstance(ev_row.get("dias_disponibles"), list) else "",
+                            "Asignados": tot_ev,
+                            "Evaluados": eval_done,
+                            "Pendientes": tot_ev - eval_done
+                        })
+                    st.dataframe(pd.DataFrame(resumen_evals), use_container_width=True, hide_index=True)
 
-                    eval_sel_email = st.selectbox("Seleccionar Evaluador para ver Ficha Individual:", df_evals["email"].tolist())
-                    eval_data = df_evals[df_evals["email"] == eval_sel_email].iloc[0]
-                    eval_id = eval_data["id_doc"]
-                    
-                    st.divider()
-                    st.markdown(f"### 📋 Legajo de Evaluador: `{eval_data.get('nombre_completo', eval_sel_email)}`")
-                    
-                    col_info1, col_info2, col_info3 = st.columns(3)
-                    with col_info1:
-                        st.write(f"**Email:** {eval_sel_email}")
-                        st.write(f"**Estado:** `{eval_data.get('estado_cuenta', 'Activo')}`")
-                        if eval_data.get('cv_url'):
-                            st.markdown(f"📄 [Abrir CV del Evaluador]({eval_data.get('cv_url')})")
-                        else:
-                            st.info("Sin CV adjunto.")
-                    with col_info2:
-                        st.write(f"**Especialidad:** {eval_data.get('nivel_especialidad', 'N/A')}")
-                        dias_actuales = eval_data.get('dias_disponibles', [])
-                        if not isinstance(dias_actuales, list):
-                            dias_actuales = []
-                        st.write(f"**Días Actuales:** {', '.join(dias_actuales)}")
-                    with col_info3:
-                        cant_evals_actual = len(df_proyectos[df_proyectos["evaluadores_asignados"].apply(lambda x: eval_sel_email in x)]) if not df_proyectos.empty else 0
-                        st.metric(f"Proyectos Asignados ({anio_edicion_actual})", cant_evals_actual)
-
-                    if cant_evals_actual > 0:
-                        if st.button(f"🚫 Desasignar a {eval_sel_email} de TODOS los proyectos de {anio_edicion_actual}"):
-                            cant_desasig = desasignar_evaluador_de_proyectos(eval_sel_email, anio_edicion_actual)
-                            st.toast(f"✅ Se quitó al evaluador de {cant_desasig} proyectos", icon="🧹")
-                            st.rerun()
-
-                    st.markdown("#### ✏️ Modificar Días Disponibles del Evaluador")
-                    dias_editados = st.multiselect(
-                        "Seleccionar días de disponibilidad:",
-                        options=["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"],
-                        default=[d for d in dias_actuales if d in ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"]],
-                        key=f"edit_dias_{eval_id}"
-                    )
-                    
-                    if st.button("Actualizar Días en Ficha", key=f"btn_save_dias_{eval_id}"):
-                        actualizar_dias_evaluador(eval_id, dias_editados)
-                        st.toast("✅ Días actualizados en legajo", icon="📅")
-                        st.rerun()
-
-                    st.markdown("#### 📜 Historial Interanual de Proyectos Evaluados")
-                    proys_evaluador = df_all_proyectos[df_all_proyectos["evaluadores_asignados"].apply(lambda x: eval_sel_email in x)] if not df_all_proyectos.empty else pd.DataFrame()
-                    if not proys_evaluador.empty:
-                        cols_m = [c for c in ["id_doc", "anio_edicion", "titulo", "nivel_agrupado", "escuela_estandarizada", "estado_evaluacion"] if c in proys_evaluador.columns]
-                        st.dataframe(proys_evaluador[cols_m], use_container_width=True, hide_index=True)
-                    else:
-                        st.info("Sin registros de proyectos evaluados aún.")
-
-                    st.divider()
-                    st.markdown("#### 💬 Bitácora / Comentarios de Desempeño Interanual")
-                    comentarios = eval_data.get("comentarios_interanuales", [])
-                    if isinstance(comentarios, list) and comentarios:
-                        for c in comentarios:
-                            st.write(f"📌 **[{c.get('fecha')}] Edición {c.get('anio_edicion', '2026')} ({c.get('autor')}):** {c.get('texto')}")
-                    else:
-                        st.info("No hay comentarios asentados aún para este evaluador.")
-                        
-                    with st.form(key=f"form_comentario_{eval_id}"):
-                        nuevo_comentario = st.text_area(f"Agregar observación sobre el desempeño para la edición {anio_edicion_actual}:")
-                        submit_com = st.form_submit_button("Guardar Comentario en Ficha")
-                        if submit_com and nuevo_comentario:
-                            agregar_comentario_evaluador(eval_id, nuevo_comentario, user_email, anio_edicion_actual)
-                            st.toast("✅ Comentario guardado en legajo", icon="📝")
-                            st.rerun()
-        tab_idx += 1
-
-    # --- TAB EXCLUSIVA ADMIN: SOLICITUDES, USUARIOS Y ELIMINACIÓN DE CUENTAS ---
-    if rol == "admin":
-        with tabs[tab_idx]:
-            st.subheader("👤 Solicitudes de Registro y Control de Usuarios")
-            
-            if not df_users_all.empty:
-                pendientes = df_users_all[df_users_all["estado_cuenta"] == "Pendiente"]
-                st.markdown("##### ⏳ Solicitudes Pendientes de Aprobación")
-                if not pendientes.empty:
-                    for idx, u in pendientes.iterrows():
-                        with st.expander(f"👤 Solicitud: {u.get('nombre_completo', 'Sin Nombre')} ({u.get('email')})"):
-                            col_p1, col_p2, col_p3 = st.columns(3)
-                            with col_p1:
-                                rol_aprob = st.selectbox("Asignar Rol", ["evaluador", "referente", "admin"], key=f"r_{u['id_doc']}")
-                            with col_p2:
-                                nivel_aprob = st.selectbox("Especialidad Nivel", ["INICIAL", "PRIMARIA", "SECUNDARIA / SUPERIOR"], key=f"n_{u['id_doc']}")
-                            with col_p3:
-                                dias_aprob = st.multiselect("Días Disponibles", ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"], default=["Lunes"], key=f"d_{u['id_doc']}")
-                                
-                            if st.button("✅ Habilitar y Activar Cuenta", key=f"btn_ap_{u['id_doc']}", type="primary"):
-                                aprobar_usuario(u['id_doc'], rol_aprob, nivel_aprob, dias_aprob)
-                                st.toast(f"✅ Cuenta activada para {u.get('email')}", icon="🎉")
-                                st.rerun()
-                else:
-                    st.success("No hay solicitudes de registro pendientes.")
+                eval_sel_email = st.selectbox("Seleccionar Evaluador para ver Ficha Individual:", df_evals["email"].tolist())
+                eval_data = df_evals[df_evals["email"] == eval_sel_email].iloc[0]
+                eval_id = eval_data["id_doc"]
                 
                 st.divider()
-                st.markdown("##### 📋 Todos los Usuarios Registrados")
-                cols_u = [c for c in ["id_doc", "email", "nombre_completo", "rol", "estado_cuenta", "nivel_especialidad"] if c in df_users_all.columns]
-                st.dataframe(df_users_all[cols_u], use_container_width=True, hide_index=True)
+                st.markdown(f"### 📋 Legajo de Evaluador: `{eval_data.get('nombre_completo', eval_sel_email)}`")
+                
+                col_info1, col_info2, col_info3 = st.columns(3)
+                with col_info1:
+                    st.write(f"**Email:** {eval_sel_email}")
+                    st.write(f"**Estado:** `{eval_data.get('estado_cuenta', 'Activo')}`")
+                    if eval_data.get('cv_url'):
+                        st.markdown(f"📄 [Abrir CV del Evaluador]({eval_data.get('cv_url')})")
+                    else:
+                        st.info("Sin CV adjunto.")
+                with col_info2:
+                    st.write(f"**Especialidad:** {eval_data.get('nivel_especialidad', 'N/A')}")
+                    dias_actuales = eval_data.get('dias_disponibles', [])
+                    if not isinstance(dias_actuales, list):
+                        dias_actuales = []
+                    st.write(f"**Días Actuales:** {', '.join(dias_actuales)}")
+                with col_info3:
+                    cant_evals_actual = len(df_proyectos[df_proyectos["evaluadores_asignados"].apply(lambda x: eval_sel_email in x)]) if not df_proyectos.empty else 0
+                    st.metric(f"Proyectos Asignados ({anio_edicion_actual})", cant_evals_actual)
 
-                st.divider()
-                st.markdown("##### 🗑️ Eliminar Cuenta de Usuario")
-                usuarios_eliminables = df_users_all[df_users_all["email"] != user_email]["email"].tolist()
-                if usuarios_eliminables:
-                    user_del_email = st.selectbox("Seleccionar cuenta a eliminar:", usuarios_eliminables, key="sel_del_user")
-                    u_del_data = df_users_all[df_users_all["email"] == user_del_email].iloc[0]
-                    
-                    st.warning(f"⚠️ **Atención:** Se eliminará de forma permanente el usuario `{user_del_email}` ({u_del_data.get('nombre_completo')}).")
-                    
-                    if st.button(f"🗑️ Confirmar Eliminar Cuenta `{user_del_email}`", type="primary"):
-                        eliminar_usuario_firestore(u_del_data["id_doc"])
-                        st.toast("✅ Usuario eliminado correctamente", icon="🗑️")
+                if cant_evals_actual > 0:
+                    if st.button(f"🚫 Desasignar a {eval_sel_email} de TODOS los proyectos de {anio_edicion_actual}"):
+                        cant_desasig = desasignar_evaluador_de_proyectos(eval_sel_email, anio_edicion_actual)
+                        st.toast(f"✅ Se quitó al evaluador de {cant_desasig} proyectos", icon="🧹")
                         st.rerun()
 
-# 2. PERFIL: EVALUADOR
+                st.markdown("#### ✏️ Modificar Días Disponibles del Evaluador")
+                dias_editados = st.multiselect(
+                    "Seleccionar días de disponibilidad:",
+                    options=["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"],
+                    default=[d for d in dias_actuales if d in ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"]],
+                    key=f"edit_dias_{eval_id}"
+                )
+                
+                if st.button("Actualizar Días en Ficha", key=f"btn_save_dias_{eval_id}"):
+                    actualizar_dias_evaluador(eval_id, dias_editados)
+                    st.toast("✅ Días actualizados en legajo", icon="📅")
+                    st.rerun()
+
+                st.markdown("#### 📜 Historial Interanual de Proyectos Evaluados")
+                proys_evaluador = df_all_proyectos[df_all_proyectos["evaluadores_asignados"].apply(lambda x: eval_sel_email in x)] if not df_all_proyectos.empty else pd.DataFrame()
+                if not proys_evaluador.empty:
+                    cols_m = [c for c in ["codigo_corto", "anio_edicion", "titulo", "nivel_agrupado", "modalidad", "escuela_estandarizada", "estado_evaluacion"] if c in proys_evaluador.columns]
+                    st.dataframe(proys_evaluador[cols_m], use_container_width=True, hide_index=True)
+                else:
+                    st.info("Sin registros de proyectos evaluados aún.")
+
+                st.divider()
+                st.markdown("#### 💬 Bitácora / Comentarios de Desempeño Interanual")
+                comentarios = eval_data.get("comentarios_interanuales", [])
+                if isinstance(comentarios, list) and comentarios:
+                    for c in comentarios:
+                        st.write(f"📌 **[{c.get('fecha')}] Edición {c.get('anio_edicion', '2026')} ({c.get('autor')}):** {c.get('texto')}")
+                else:
+                    st.info("No hay comentarios asentados aún para este evaluador.")
+                    
+                with st.form(key=f"form_comentario_{eval_id}"):
+                    nuevo_comentario = st.text_area(f"Agregar observación sobre el desempeño para la edición {anio_edicion_actual}:")
+                    submit_com = st.form_submit_button("Guardar Comentario en Ficha")
+                    if submit_com and nuevo_comentario:
+                        agregar_comentario_evaluador(eval_id, nuevo_comentario, user_email, anio_edicion_actual)
+                        st.toast("✅ Comentario guardado en legajo", icon="📝")
+                        st.rerun()
+
+    # --- TAB 7: SOLICITUDES Y USUARIOS (ADMIN) ---
+    with tabs[7]:
+        st.subheader("👤 Solicitudes de Registro y Control de Usuarios")
+        if not df_users_all.empty:
+            pendientes = df_users_all[df_users_all["estado_cuenta"] == "Pendiente"]
+            st.markdown("##### ⏳ Solicitudes Pendientes de Aprobación")
+            if not pendientes.empty:
+                for idx, u in pendientes.iterrows():
+                    with st.expander(f"👤 Solicitud: {u.get('nombre_completo', 'Sin Nombre')} ({u.get('email')})"):
+                        col_p1, col_p2, col_p3 = st.columns(3)
+                        with col_p1:
+                            rol_aprob = st.selectbox("Asignar Rol", ["evaluador", "referente", "admin"], key=f"r_{u['id_doc']}")
+                        with col_p2:
+                            nivel_aprob = st.selectbox("Especialidad Nivel", ["INICIAL", "PRIMARIA", "SECUNDARIA / SUPERIOR"], key=f"n_{u['id_doc']}")
+                        with col_p3:
+                            dias_aprob = st.multiselect("Días Disponibles", ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"], default=["Lunes"], key=f"d_{u['id_doc']}")
+                            
+                        if st.button("✅ Habilitar y Activar Cuenta", key=f"btn_ap_{u['id_doc']}", type="primary"):
+                            aprobar_usuario(u['id_doc'], rol_aprob, nivel_aprob, dias_aprob)
+                            st.toast(f"✅ Cuenta activada para {u.get('email')}", icon="🎉")
+                            st.rerun()
+            else:
+                st.success("No hay solicitudes de registro pendientes.")
+            
+            st.divider()
+            st.markdown("##### 📋 Todos los Usuarios Registrados")
+            cols_u = [c for c in ["id_doc", "email", "nombre_completo", "rol", "estado_cuenta", "nivel_especialidad"] if c in df_users_all.columns]
+            st.dataframe(df_users_all[cols_u], use_container_width=True, hide_index=True)
+
+            st.divider()
+            st.markdown("##### 🗑️ Eliminar Cuenta de Usuario")
+            usuarios_eliminables = df_users_all[df_users_all["email"] != user_email]["email"].tolist()
+            if usuarios_eliminables:
+                user_del_email = st.selectbox("Seleccionar cuenta a eliminar:", usuarios_eliminables, key="sel_del_user")
+                u_del_data = df_users_all[df_users_all["email"] == user_del_email].iloc[0]
+                
+                st.warning(f"⚠️ **Atención:** Se eliminará de forma permanente el usuario `{user_del_email}` ({u_del_data.get('nombre_completo')}).")
+                
+                if st.button(f"🗑️ Confirmar Eliminar Cuenta `{user_del_email}`", type="primary"):
+                    eliminar_usuario_firestore(u_del_data["id_doc"])
+                    st.toast("✅ Usuario eliminado correctamente", icon="🗑️")
+                    st.rerun()
+
+
+# =========================================================
+# PERFIL 2: REFERENTE (SOLO PROYECTOS CON FILTROS Y ASISTENCIA)
+# =========================================================
+elif rol == "referente":
+    st.title(f"📋 Feria de Ciencias ({anio_edicion_actual}) - Portal Referente")
+    df_all_proyectos = obtener_proyectos_cached()
+    df_proyectos = df_all_proyectos[df_all_proyectos["anio_edicion"] == anio_edicion_actual] if not df_all_proyectos.empty else pd.DataFrame()
+
+    tab_ref_proys, tab_ref_asist = st.tabs([
+        "📌 Proyectos Inscriptos",
+        "🎟️ Carga de Asistencia"
+    ])
+
+    with tab_ref_proys:
+        st.subheader(f"Fichas de Proyectos ({anio_edicion_actual})")
+        if not df_proyectos.empty:
+            col_f1, col_f2, col_f3, col_f4 = st.columns([1, 1, 1, 1.2])
+            with col_f1:
+                niveles_opts = ["TODOS"] + sorted(df_proyectos['nivel_agrupado'].unique().tolist())
+                filtro_grupo_nivel = st.selectbox("Nivel Educativo", niveles_opts, key="ref_f_niv")
+            with col_f2:
+                modalidades_opts = ["TODAS"] + sorted(df_proyectos['modalidad'].unique().tolist())
+                filtro_modalidad = st.selectbox("Modalidad", modalidades_opts, key="ref_f_mod")
+            with col_f3:
+                escuelas_opts = ["TODAS"] + sorted(df_proyectos['escuela_estandarizada'].unique().tolist())
+                filtro_escuela = st.selectbox("Escuela", escuelas_opts, key="ref_f_esc")
+            with col_f4:
+                busqueda_txt = st.text_input("Buscar por código (ej: F26-001) o título", key="ref_f_busq")
+
+            df_cards = df_proyectos.copy()
+            if filtro_grupo_nivel != "TODOS":
+                df_cards = df_cards[df_cards['nivel_agrupado'] == filtro_grupo_nivel]
+            if filtro_modalidad != "TODAS":
+                df_cards = df_cards[df_cards['modalidad'] == filtro_modalidad]
+            if filtro_escuela != "TODAS":
+                df_cards = df_cards[df_cards['escuela_estandarizada'] == filtro_escuela]
+            if busqueda_txt:
+                df_cards = df_cards[
+                    df_cards['titulo'].astype(str).str.contains(busqueda_txt, case=False, na=False) |
+                    df_cards['codigo_corto'].astype(str).str.contains(busqueda_txt, case=False, na=False)
+                ]
+
+            st.caption(f"Mostrando **{len(df_cards)}** de {len(df_proyectos)} proyectos de la edición {anio_edicion_actual}")
+
+            for idx, p in df_cards.iterrows():
+                cod_c = p.get('codigo_corto', p.get('id_doc'))
+                with st.expander(f"🏷️ [{cod_c}] {p.get('titulo', 'Sin Título')}  —  {p.get('nivel_agrupado', 'N/A')} | {p.get('modalidad', '')}"):
+                    renderizar_ficha_proyecto_integrada(p, rol_usuario="referente")
+        else:
+            st.info(f"No hay proyectos cargados para la edición {anio_edicion_actual}.")
+
+    with tab_ref_asist:
+        st.subheader(f"Registro de Asistencia ({anio_edicion_actual})")
+        if not df_proyectos.empty:
+            opciones_busqueda = []
+            mapa_proyectos = {}
+            for idx, p in df_proyectos.iterrows():
+                cod_c = str(p.get("codigo_corto", p.get("id_doc", "")))
+                p_tit = str(p.get("titulo", "Sin Título"))
+                p_doc = str(p.get("docente_cargo", "")) if str(p.get("docente_cargo", "")).strip() else str(p.get("docente_email", ""))
+                p_dni = str(p.get("docente_dni", ""))
+                
+                label = f"{cod_c} | {p_tit[:40]}... | Docente: {p_doc} (DNI: {p_dni})"
+                opciones_busqueda.append(label)
+                mapa_proyectos[label] = p
+                
+            seleccion_label = st.selectbox(
+                f"Buscar Proyecto ({anio_edicion_actual}) por Código, Nombre o DNI de Docente:",
+                options=opciones_busqueda
+            )
+            proyecto_sel = mapa_proyectos[seleccion_label]
+            
+            st.divider()
+            col_regist, col_hist = st.columns([1, 1.2])
+            
+            with col_regist:
+                st.markdown("##### 🎟️ Registrar Asistencia")
+                doc_nombre_default = str(proyecto_sel.get('docente_cargo') or proyecto_sel.get('docente_email') or "").strip()
+                doc_dni_default = limpiar_dni(proyecto_sel.get('docente_dni', ''))
+                st.write(f"**Proyecto:** `{proyecto_sel.get('codigo_corto')}` - {proyecto_sel.get('titulo')}")
+                st.write(f"**Docente Inscrito:** {doc_nombre_default} (DNI: {doc_dni_default})")
+                
+                c_doc1, c_doc2 = st.columns([1.4, 1])
+                with c_doc1:
+                    docente_asistente_nom = st.text_input("Nombre del Docente Asistente", value=doc_nombre_default)
+                with c_doc2:
+                    docente_asistente_dni = st.text_input("DNI del Docente (sin puntos)", value=doc_dni_default)
+
+                cap_nom = st.selectbox("Instancia de Asistencia", [
+                    "Capacitación 1 - General", 
+                    "Capacitación 2 - Metodología", 
+                    "Feria de Ciencias - Instancia Exposición / Stand 1",
+                    "Feria de Ciencias - Instancia Exposición / Stand 2"
+                ])
+                pres = st.checkbox("Presente", value=True)
+                
+                if st.button("Guardar Registro de Asistencia", type="primary"):
+                    if docente_asistente_nom.strip():
+                        guardar_asistencia(
+                            proyecto_sel.get('id_doc'),
+                            docente_asistente_nom,
+                            docente_asistente_dni,
+                            cap_nom,
+                            pres,
+                            anio_edicion_actual
+                        )
+                        st.toast("✅ Asistencia registrada", icon="💾")
+                        st.rerun()
+                    else:
+                        st.warning("Ingresá el nombre del docente asistente.")
+
+            with col_hist:
+                st.markdown(f"##### 📋 Asistencias Registradas (`{proyecto_sel.get('codigo_corto')}`)")
+                df_asist_all = obtener_asistencias_cached()
+                df_asist_edicion = df_asist_all[df_asist_all["anio_edicion"] == anio_edicion_actual] if not df_asist_all.empty else pd.DataFrame()
+                
+                if not df_asist_edicion.empty and "proyecto_id" in df_asist_edicion.columns:
+                    asist_proy = df_asist_edicion[df_asist_edicion["proyecto_id"] == proyecto_sel.get('id_doc')]
+                    if not asist_proy.empty:
+                        cols_hist = [c for c in ["capacitacion", "docente", "presente", "fecha"] if c in asist_proy.columns]
+                        st.dataframe(asist_proy[cols_hist], use_container_width=True, hide_index=True)
+                    else:
+                        st.info("Sin registros de asistencia acumulados para este proyecto.")
+                else:
+                    st.info("Sin registros de asistencia en esta edición aún.")
+        else:
+            st.info(f"No hay proyectos cargados para la edición {anio_edicion_actual}.")
+
+
+# =========================================================
+# PERFIL 3: EVALUADOR
+# =========================================================
 elif rol == "evaluador":
     st.title(f"📝 Portal de Evaluación Pedagógica ({anio_edicion_actual})")
     
@@ -1351,25 +1928,17 @@ elif rol == "evaluador":
     proyectos_anio = [p for p in proyectos if p.get("anio_edicion", "2026") == anio_edicion_actual]
     
     if proyectos_anio:
-        st.info(f"Tenés **{len(proyectos_anio)}** proyecto(s) asignado(s) para la edición {anio_edicion_actual}.")
+        st.info(f"Tenés **{len(proyectos_anio)}** proyecto(s) asignado(s) para la edición {anio_edicion_actual}. Usá el **Código del Proyecto** para completar el Formulario de Evaluación.")
         for p in proyectos_anio:
-            with st.expander(f"📌 [{p.get('id_doc')}] {p.get('titulo', 'Sin Título')}"):
-                evals = normalizar_lista(p.get('evaluadores_asignados'))
-                st.write(f"**Nivel Educativo:** {p.get('nivel_agrupado', 'N/A')}")
-                st.write(f"**Escuela:** {p.get('escuela_estandarizada', 'N/A')}")
-                st.write(f"**Evaluadores del Equipo:** {', '.join(evals)}")
-                
-                st.markdown("**Resumen:**")
-                st.info(p.get('resumen', 'Sin resumen cargado.'))
-                
-                col1, col2 = st.columns(2)
-                with col1:
-                    if p.get('drive_pdf'): st.markdown(f"📄 [Abrir PDF]({p.get('drive_pdf')})")
-                with col2:
-                    if p.get('youtube_url'): st.markdown(f"🎬 [Ver Video]({p.get('youtube_url')})")
+            cod_c = p.get('codigo_corto', p.get('id_doc'))
+            est_ev = p.get('estado_evaluacion', 'Asignado')
+            icono_ev = "✅" if est_ev == "Evaluado" else "⏳"
+            with st.expander(f"{icono_ev} [{cod_c}] {p.get('titulo', 'Sin Título')} ({est_ev})"):
+                st.success(f"🔑 **Código del Proyecto para el Formulario de Evaluación:** `{cod_c}`")
+                renderizar_ficha_proyecto_integrada(p, rol_usuario="evaluador")
                 
                 st.divider()
-                st.subheader("Devolución Pedagógica Cualitativa")
+                st.subheader("Devolución Pedagógica Cualitativa (Opcional / Respaldo en App)")
 
                 devs_map = p.get("devoluciones_por_evaluador", {})
                 if isinstance(devs_map, dict):
@@ -1389,14 +1958,14 @@ elif rol == "evaluador":
                     mi_dev_guardada = str(p.get("devolucion", ""))
 
                 devolucion = st.text_area(
-                    "Tu registro de observaciones y retroalimentación pedagógica para el proyecto (sin puntaje):", 
+                    "Observaciones y retroalimentación pedagógica (si no lo cargaste por el Forms externo):", 
                     value=mi_dev_guardada, 
                     key=f"d_{p['id_doc']}"
                 )
                 
-                if st.button("Guardar Mi Devolución", key=f"btn_{p['id_doc']}"):
+                if st.button("Guardar Devolución en Portal", key=f"btn_{p['id_doc']}"):
                     guardar_devolucion_evaluador(p['id_doc'], user_doc_id, user_email, devolucion)
-                    st.toast("✅ Tu devolución fue guardada sin pisar al resto del equipo", icon="💾")
-                    st.success("Guardado en Firebase.")
+                    st.toast("✅ Devolución guardada", icon="💾")
+                    st.rerun()
     else:
         st.info(f"No tenés proyectos asignados para la edición {anio_edicion_actual}.")
