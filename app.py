@@ -42,6 +42,13 @@ st.markdown("""
 # ---------------------------------------------------------
 SESSION_TIMEOUT_SECONDS = 3600  # 60 minutos de inactividad
 
+INSTANCIAS_ASISTENCIA_OFICIALES = [
+    "Capacitación 1 - General",
+    "Capacitación 2 - Metodología",
+    "Feria de Ciencias - Instancia Exposición / Stand 1",
+    "Feria de Ciencias - Instancia Exposición / Stand 2"
+]
+
 @st.cache_resource
 def init_firebase():
     if not firebase_admin._apps:
@@ -125,10 +132,6 @@ def validar_url_segura(url_raw: str) -> str:
     return ""
 
 def generar_id_y_codigo_estable(anio_edicion: str, marca_temporal: str, cue: str, titulo: str, dni_docente: str, fallback_idx: int) -> tuple[str, str]:
-    """
-    Genera IDs únicos de 40 bits (10 hex) y códigos cortos de 24 bits (6 hex)
-    deterministas e inmunes al reordenamiento de filas.
-    """
     clean_anio = str(anio_edicion).strip()
     sufijo_anio = clean_anio[-2:] if len(clean_anio) >= 2 else "26"
 
@@ -165,6 +168,34 @@ def normalizar_codigo_match(codigo_raw: str) -> str:
         s = f"{m.group(1)}-{m.group(2)}"
     return s
 
+def normalizar_rol_asistencia(rol_raw: str) -> str:
+    if pd.isna(rol_raw) or not str(rol_raw).strip():
+        return ""
+    s = str(rol_raw).strip().upper()
+    if "DOC" in s:
+        return "DOCENTE"
+    if "EVAL" in s:
+        return "EVALUADOR"
+    return ""
+
+def normalizar_instancia_asistencia(inst_raw: str) -> str:
+    if pd.isna(inst_raw) or not str(inst_raw).strip():
+        return ""
+    s = str(inst_raw).strip()
+    for oficial in INSTANCIAS_ASISTENCIA_OFICIALES:
+        if s.lower() == oficial.lower():
+            return oficial
+    sl = s.lower()
+    if "cap" in sl and ("1" in sl or "general" in sl):
+        return INSTANCIAS_ASISTENCIA_OFICIALES[0]
+    if "cap" in sl and ("2" in sl or "metod" in sl):
+        return INSTANCIAS_ASISTENCIA_OFICIALES[1]
+    if ("feria" in sl or "stand" in sl or "expos" in sl) and "2" in sl:
+        return INSTANCIAS_ASISTENCIA_OFICIALES[3]
+    if "feria" in sl or "stand" in sl or "expos" in sl:
+        return INSTANCIAS_ASISTENCIA_OFICIALES[2]
+    return ""
+
 def limpiar_clave_firestore(texto):
     clean = str(texto).replace("\n", " ").replace("\r", " ")
     clean = re.sub(r'[.~*/\[\]#$]', '_', clean)
@@ -193,9 +224,6 @@ def generar_clave_temporal() -> str:
     return f"Feria{secrets.randbelow(9000) + 1000}{secrets.token_hex(2).upper()}"
 
 def tiene_conflicto_interes(evaluador_dict: dict, proyecto_dict: dict) -> tuple[bool, str]:
-    """
-    Comprueba si el evaluador tiene conflicto de interés con la escuela o CUE del proyecto.
-    """
     conflictos_raw = normalizar_lista(evaluador_dict.get("conflictos_interes", []))
     if not conflictos_raw:
         return False, ""
@@ -252,6 +280,7 @@ def obtener_usuarios_cached():
         d = doc.to_dict() | {"id_doc": doc.id}
         d.pop("password", None)
         d["conflictos_interes"] = normalizar_lista(d.get("conflictos_interes"))
+        d["dni"] = limpiar_dni(d.get("dni", ""))
         data.append(d)
     df = pd.DataFrame(data)
     
@@ -284,6 +313,8 @@ def obtener_asistencias_cached():
             df["anio_edicion"] = "2026"
         if "docente_dni" not in df.columns:
             df["docente_dni"] = ""
+        if "rol_asistente" not in df.columns:
+            df["rol_asistente"] = "DOCENTE"
     return df
 
 @st.cache_data(ttl=120)
@@ -414,10 +445,13 @@ def extraer_alertas_inscripcion(df_proyectos):
 
     return pd.DataFrame(registros_alertas)
 
-def autorregistro_usuario(email, password, nombre, escuela_origen=""):
+def autorregistro_usuario(email, password, nombre, dni="", escuela_origen=""):
     clean_email = email.strip().lower()
     if not validar_email_formato(clean_email):
         return False, "Ingresá un correo electrónico con formato válido."
+    dni_limpio = limpiar_dni(dni)
+    if not dni_limpio:
+        return False, "Ingresá un DNI numérico válido (7 a 9 dígitos) para poder acreditar asistencias."
     ok_pw, msg_pw = validar_complejidad_password(password)
     if not ok_pw:
         return False, msg_pw
@@ -434,6 +468,7 @@ def autorregistro_usuario(email, password, nombre, escuela_origen=""):
         "password": hashear_password(password),
         "debe_cambiar_password": False,
         "nombre_completo": nombre.strip(),
+        "dni": dni_limpio,
         "rol": "evaluador",
         "estado_cuenta": "Pendiente",
         "nivel_especialidad": "Sin Definir",
@@ -542,12 +577,19 @@ def desasignar_evaluador_de_proyectos(email, anio_edicion):
     st.cache_data.clear()
     return cont
 
-def actualizar_legajo_evaluador(doc_id, nuevos_dias, conflictos_lista):
-    db.collection("Usuarios").document(doc_id).update({
+def actualizar_legajo_evaluador(doc_id, nuevos_dias, conflictos_lista, dni_eval=""):
+    payload = {
         "dias_disponibles": nuevos_dias,
         "conflictos_interes": [c.strip() for c in conflictos_lista if c.strip()]
-    })
+    }
+    if dni_eval.strip():
+        dni_ok = limpiar_dni(dni_eval)
+        if not dni_ok:
+            return False, "El DNI debe tener entre 7 y 9 dígitos numéricos."
+        payload["dni"] = dni_ok
+    db.collection("Usuarios").document(doc_id).update(payload)
     st.cache_data.clear()
+    return True, "Legajo actualizado correctamente."
 
 def guardar_cv_evaluador(doc_id, cv_link):
     db.collection("Usuarios").document(doc_id).update({
@@ -577,38 +619,39 @@ def autorizar_docente_en_proyecto(proyecto_id, nuevo_dni, admin_email, anio_edic
     st.cache_data.clear()
     return True, f"DNI {dni_norm} habilitado para acreditar puntaje en este proyecto."
 
-def guardar_asistencia(proyecto_dict, docente_nombre, docente_dni, capacitacion, presente, anio_edicion, registrado_por):
+def guardar_asistencia(proyecto_dict, docente_nombre, docente_dni, capacitacion, presente, anio_edicion, registrado_por, rol_asistente="DOCENTE"):
     dni_norm = limpiar_dni(docente_dni)
     if not dni_norm:
-        return False, "El DNI del docente debe ser numérico y válido (7 a 9 dígitos)."
+        return False, "El DNI debe ser numérico y válido (7 a 9 dígitos)."
 
-    proyecto_id = proyecto_dict.get("id_doc")
-    dni_titular = limpiar_dni(proyecto_dict.get("docente_dni", ""))
-    dnis_autorizados = set(normalizar_lista(proyecto_dict.get("docentes_autorizados_dni")))
-    if dni_titular:
-        dnis_autorizados.add(dni_titular)
+    proyecto_id = proyecto_dict.get("id_doc", "") if isinstance(proyecto_dict, dict) else ""
+    if rol_asistente == "DOCENTE" and isinstance(proyecto_dict, dict):
+        dni_titular = limpiar_dni(proyecto_dict.get("docente_dni", ""))
+        dnis_autorizados = set(normalizar_lista(proyecto_dict.get("docentes_autorizados_dni")))
+        if dni_titular:
+            dnis_autorizados.add(dni_titular)
 
-    # Validar que el docente esté habilitado para acreditar en este proyecto
-    if dnis_autorizados and dni_norm not in dnis_autorizados:
-        return False, f"El DNI {dni_norm} no figura como docente titular ni co-docente autorizado de este proyecto. Un administrador debe autorizarlo primero si corresponde."
+        if dnis_autorizados and dni_norm not in dnis_autorizados:
+            return False, f"El DNI {dni_norm} no figura como docente titular ni co-docente autorizado de este proyecto. Un administrador debe autorizarlo primero si corresponde."
 
     clean_anio = str(anio_edicion).strip()
     existentes = (
         db.collection("asistencias")
         .where("anio_edicion", "==", clean_anio)
-        .where("proyecto_id", "==", proyecto_id)
+        .where("rol_asistente", "==", rol_asistente)
         .where("docente_dni", "==", dni_norm)
         .where("capacitacion", "==", capacitacion)
         .limit(1)
         .get()
     )
     if existentes:
-        return False, f"Ya existe una asistencia registrada para el DNI {dni_norm} en '{capacitacion}' de este proyecto."
+        return False, f"Ya existe una asistencia registrada para el DNI {dni_norm} ({rol_asistente}) en '{capacitacion}'."
 
-    etiqueta_docente = f"{docente_nombre.strip()} (DNI: {dni_norm})"
+    etiqueta = f"{docente_nombre.strip()} (DNI: {dni_norm})"
     db.collection("asistencias").add({
         "proyecto_id": proyecto_id,
-        "docente": etiqueta_docente,
+        "rol_asistente": rol_asistente,
+        "docente": etiqueta,
         "docente_nombre": docente_nombre.strip(),
         "docente_dni": dni_norm,
         "capacitacion": capacitacion,
@@ -619,6 +662,189 @@ def guardar_asistencia(proyecto_dict, docente_nombre, docente_dni, capacitacion,
     })
     st.cache_data.clear()
     return True, "Asistencia registrada correctamente."
+
+def preparar_asistencia_masiva_csv(df_asist_csv, df_proyectos_edicion, df_usuarios_all, df_asist_existentes, anio_edicion):
+    """
+    Lee el Excel/CSV de backup con las 4 columnas exactas:
+    ROL (DOCENTE o EVALUADOR), NOMBRE APELLIDO, DNI e INSTANCIA.
+    Cruza automáticamente por DNI contra proyectos (si es DOCENTE) o usuarios activos (si es EVALUADOR).
+    """
+    def col_search(keywords):
+        for c in df_asist_csv.columns:
+            if any(k in str(c).lower() for k in keywords):
+                return c
+        return None
+
+    c_rol = col_search(["rol"])
+    c_nom = col_search(["nombre", "apellido"])
+    c_dni = col_search(["dni", "documento"])
+    c_inst = col_search(["instancia", "capacitacion", "capacitación", "evento"])
+
+    faltantes = []
+    if not c_rol:
+        faltantes.append("ROL")
+    if not c_nom:
+        faltantes.append("NOMBRE APELLIDO")
+    if not c_dni:
+        faltantes.append("DNI")
+    if not c_inst:
+        faltantes.append("INSTANCIA")
+    if faltantes:
+        return False, faltantes, [], pd.DataFrame()
+
+    # Mapa DNI -> lista de proyectos habilitados en la edición
+    mapa_dni_proyectos = {}
+    if not df_proyectos_edicion.empty:
+        for _, p in df_proyectos_edicion.iterrows():
+            p_dict = p.to_dict()
+            dnis_p = set(normalizar_lista(p_dict.get("docentes_autorizados_dni")))
+            dni_tit = limpiar_dni(p_dict.get("docente_dni", ""))
+            if dni_tit:
+                dnis_p.add(dni_tit)
+            for d in dnis_p:
+                mapa_dni_proyectos.setdefault(d, []).append(p_dict)
+
+    # Mapa DNI -> evaluador registrado en Usuarios
+    mapa_dni_evaluadores = {}
+    if not df_usuarios_all.empty and "dni" in df_usuarios_all.columns:
+        df_ev_act = df_usuarios_all[df_usuarios_all["rol"] == "evaluador"]
+        for _, u in df_ev_act.iterrows():
+            d_u = limpiar_dni(u.get("dni", ""))
+            if d_u:
+                mapa_dni_evaluadores[d_u] = u.to_dict()
+
+    # Claves existentes en Firestore: (rol_asistente, dni, instancia)
+    claves_existentes_db = set()
+    if not df_asist_existentes.empty:
+        for _, r_ex in df_asist_existentes.iterrows():
+            claves_existentes_db.add((
+                str(r_ex.get("rol_asistente", "DOCENTE")).strip().upper(),
+                limpiar_dni(r_ex.get("docente_dni", "")),
+                str(r_ex.get("capacitacion", "")).strip()
+            ))
+
+    claves_vistas_archivo = set()
+    registros_validos = []
+    filas_preview = []
+
+    for idx, row in df_asist_csv.iterrows():
+        rol_norm = normalizar_rol_asistencia(row.get(c_rol, ""))
+        nom_raw = str(row.get(c_nom, "")).strip() if pd.notna(row.get(c_nom)) else ""
+        dni_norm = limpiar_dni(row.get(c_dni, ""))
+        inst_oficial = normalizar_instancia_asistencia(row.get(c_inst, ""))
+
+        motivo_error = ""
+        proyecto_id_vinculado = ""
+        detalle_destino = ""
+
+        if not rol_norm:
+            motivo_error = f"ROL inválido: '{row.get(c_rol, '')}' (debe ser DOCENTE o EVALUADOR)"
+        elif not dni_norm:
+            motivo_error = f"DNI inválido: '{row.get(c_dni, '')}' (7 a 9 dígitos)"
+        elif not inst_oficial:
+            motivo_error = f"INSTANCIA no reconocida: '{row.get(c_inst, '')}'"
+        else:
+            clave_unica = (rol_norm, dni_norm, inst_oficial)
+            if clave_unica in claves_existentes_db:
+                motivo_error = "Asistencia ya registrada previamente en el sistema"
+            elif clave_unica in claves_vistas_archivo:
+                motivo_error = "Fila duplicada dentro del mismo archivo"
+            elif rol_norm == "DOCENTE":
+                proys_doc = mapa_dni_proyectos.get(dni_norm, [])
+                if not proys_doc:
+                    motivo_error = f"DNI {dni_norm} no figura como docente inscripto/autorizado en ningún proyecto de {anio_edicion}"
+                else:
+                    proyecto_id_vinculado = proys_doc[0]["id_doc"]
+                    cods = ", ".join(p.get("codigo_corto", p["id_doc"]) for p in proys_doc)
+                    detalle_destino = f"Proyecto(s): {cods}"
+                    claves_vistas_archivo.add(clave_unica)
+            elif rol_norm == "EVALUADOR":
+                ev_obj = mapa_dni_evaluadores.get(dni_norm)
+                if not ev_obj:
+                    motivo_error = f"DNI {dni_norm} no coincide con ningún evaluador registrado (verificá su DNI en Ficha Evaluadores)"
+                else:
+                    proyecto_id_vinculado = f"EVAL-{ev_obj.get('id_doc', dni_norm)}"
+                    detalle_destino = f"Evaluador: {ev_obj.get('email', '')}"
+                    claves_vistas_archivo.add(clave_unica)
+
+        if motivo_error:
+            filas_preview.append({
+                "Fila": idx + 1,
+                "Estado": "⚠️ Omitido",
+                "ROL": rol_norm or str(row.get(c_rol, "")),
+                "NOMBRE APELLIDO": nom_raw or "-",
+                "DNI": dni_norm or str(row.get(c_dni, "")),
+                "INSTANCIA": inst_oficial or str(row.get(c_inst, "")),
+                "Vinculación / Motivo": motivo_error
+            })
+        else:
+            nombre_final = nom_raw or f"{rol_norm.title()} DNI {dni_norm}"
+            registros_validos.append({
+                "proyecto_id": proyecto_id_vinculado,
+                "rol_asistente": rol_norm,
+                "docente": f"{nombre_final} (DNI: {dni_norm})",
+                "docente_nombre": nombre_final,
+                "docente_dni": dni_norm,
+                "capacitacion": inst_oficial,
+                "presente": True,
+                "anio_edicion": str(anio_edicion).strip()
+            })
+            filas_preview.append({
+                "Fila": idx + 1,
+                "Estado": "✅ Válido",
+                "ROL": rol_norm,
+                "NOMBRE APELLIDO": nombre_final,
+                "DNI": dni_norm,
+                "INSTANCIA": inst_oficial,
+                "Vinculación / Motivo": detalle_destino
+            })
+
+    return True, [], registros_validos, pd.DataFrame(filas_preview)
+
+def ejecutar_importacion_asistencia_masiva(registros_validos, usuario_email, anio_edicion):
+    batch = db.batch()
+    ops = 0
+    for reg in registros_validos:
+        doc_ref = db.collection("asistencias").document()
+        payload = reg.copy()
+        payload["registrado_por"] = f"{usuario_email} (Backup CSV)"
+        payload["fecha"] = firestore.SERVER_TIMESTAMP
+        batch.set(doc_ref, payload)
+        ops += 1
+        if ops % 400 == 0:
+            batch.commit()
+            batch = db.batch()
+
+    if ops % 400 != 0:
+        batch.commit()
+
+    registrar_bitacora_admin("Importación Backup Asistencia", f"{ops} registros cargados por CSV/Excel", usuario_email, anio_edicion)
+    st.cache_data.clear()
+    return ops
+
+def generar_plantilla_backup_asistencia() -> bytes:
+    df_modelo = pd.DataFrame([
+        {
+            "ROL": "DOCENTE",
+            "NOMBRE APELLIDO": "María Gómez",
+            "DNI": "30123456",
+            "INSTANCIA": INSTANCIAS_ASISTENCIA_OFICIALES[0]
+        },
+        {
+            "ROL": "EVALUADOR",
+            "NOMBRE APELLIDO": "Carlos Ruiz",
+            "DNI": "27987654",
+            "INSTANCIA": INSTANCIAS_ASISTENCIA_OFICIALES[2]
+        }
+    ])
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="xlsxwriter") as writer:
+        df_modelo.to_excel(writer, sheet_name="Backup_Asistencia", index=False)
+        pd.DataFrame({
+            "Roles_Validos": ["DOCENTE", "EVALUADOR"],
+            "Instancias_Validas": INSTANCIAS_ASISTENCIA_OFICIALES + ["", ""]
+        }).to_excel(writer, sheet_name="Valores_Permitidos", index=False)
+    return buf.getvalue()
 
 def actualizar_registro_asistencia(id_asist, nuevo_estado_presente, usuario_email, anio_edicion):
     db.collection("asistencias").document(id_asist).update({
@@ -691,12 +917,6 @@ def guardar_devolucion_evaluador(proyecto_id, eval_doc_id, eval_email, texto_dev
     st.cache_data.clear()
 
 def asignacion_automatica_equilibrada(tamano_grupo, filtro_nivel, filtro_dia, anio_edicion, solo_sin_asignar=True, admin_email=""):
-    """
-    Asignación automática con:
-    1. Exclusión estricta por conflictos de interés (escuela / CUE).
-    2. Balanceo de carga global + penalización por repetición de duplas.
-    3. Paso de optimización local para reducir la brecha máxima entre evaluadores.
-    """
     df_p = obtener_proyectos_cached()
     df_u = obtener_usuarios_cached()
     clean_anio = str(anio_edicion).strip()
@@ -742,7 +962,6 @@ def asignacion_automatica_equilibrada(tamano_grupo, filtro_nivel, filtro_dia, an
     emails_disponibles = sorted(mapa_eval_obj.keys())
     todas_combinaciones = list(combinations(emails_disponibles, tamano_grupo))
 
-    # Ordenar primero los proyectos más restringidos (con más conflictos de interés)
     proyectos_ordenados = sorted(
         proyectos_target,
         key=lambda p: sum(1 for em in emails_disponibles if tiene_conflicto_interes(mapa_eval_obj[em], p)[0]),
@@ -781,7 +1000,6 @@ def asignacion_automatica_equilibrada(tamano_grupo, filtro_nivel, filtro_dia, an
     if not asignaciones_plan:
         return 0, "No se pudieron formar equipos sin conflictos de interés para los proyectos seleccionados."
 
-    # Fase 2: Rebalanceo local para reducir diferencia entre evaluador más cargado y menos cargado
     for _ in range(30):
         em_max = max(carga_eval, key=carga_eval.get)
         em_min = min(carga_eval, key=carga_eval.get)
@@ -918,7 +1136,7 @@ def preparar_datos_csv(df, anio_edicion, mapeo_cols):
             "modalidad": normalizar_modalidad(mod_raw, datos_completos_excel),
             "docente_cargo": str(row.get(c_docente, "")).strip() if c_docente else "",
             "docente_dni": dni_val,
-            "docente_autorizados_dni": [dni_val] if dni_val else [],
+            "docentes_autorizados_dni": [dni_val] if dni_val else [],
             "docente_email": str(row.get(c_email, "")).strip() if c_email else "",
             "resumen": str(row.get(c_resumen, "")) if c_resumen else "",
             "drive_pdf": validar_url_segura(row.get(c_pdf, "")) if c_pdf else "",
@@ -943,7 +1161,6 @@ def ejecutar_importacion_csv(registros, modo_importacion, admin_email, anio_edic
     omitidos_dup = 0
 
     for reg in registros:
-        # Bloquear filas duplicadas dentro del mismo archivo para evitar sobrescritura
         if reg["duplicado_en_csv"]:
             omitidos_dup += 1
             continue
@@ -968,8 +1185,7 @@ def ejecutar_importacion_csv(registros, modo_importacion, admin_email, anio_edic
 
         elif modo_importacion == "actualizar_seguro":
             if existe:
-                # No pisar co-docentes ya agregados manualmente
-                data.pop("docente_autorizados_dni", None)
+                data.pop("docentes_autorizados_dni", None)
                 batch.update(doc_ref, data)
                 actualizados_cnt += 1
             else:
@@ -1062,7 +1278,6 @@ def procesar_match_evaluaciones_forms(df_eval_csv, col_codigo, cols_devolucion, 
                 }
 
             clave_entrada = limpiar_clave_firestore(f"FORMS_{eval_autor.lower()}")
-            # Si el mismo evaluador envió dos veces en el CSV, prevalece la última sin duplicar
             agrupado_por_doc[doc_id]["entradas_por_clave"][clave_entrada] = {
                 "email": eval_autor,
                 "origen": "Forms Externo",
@@ -1132,10 +1347,10 @@ def aplicar_match_evaluaciones_firestore(agrupado_por_doc, conservar_previas, ad
     st.cache_data.clear()
     return ops
 
-def calcular_acreditacion_individual_por_dni(df_proyectos, df_asist_edicion, req_caps, req_feria):
+def calcular_acreditacion_individual_por_dni(df_proyectos, df_users_all, df_asist_edicion, req_caps, req_feria):
     """
-    Acreditación individual por DNI único, validando que cada asistencia corresponda
-    a un docente titular o co-docente autorizado del proyecto vinculado.
+    Calcula el padrón oficial de acreditación individual por DNI único tanto para DOCENTES
+    como para EVALUADORES, consolidando sus asistencias a capacitaciones e instancias de feria.
     """
     asist_validas = df_asist_edicion[df_asist_edicion["presente"] == True].copy() if not df_asist_edicion.empty else pd.DataFrame()
 
@@ -1156,9 +1371,10 @@ def calcular_acreditacion_individual_por_dni(df_proyectos, df_asist_edicion, req
             "docente_email": str(p_row.get("docente_email", "")).strip()
         }
 
-    docentes_por_dni = {}
+    personas_por_clave = {}
     sin_dni_list = []
 
+    # 1. Indexar Docentes inscriptos
     for p_id, meta in mapa_proy_meta.items():
         dni = meta["docente_dni"]
         nombre = meta["docente_cargo"] or meta["docente_email"] or "Sin Nombre"
@@ -1173,22 +1389,45 @@ def calcular_acreditacion_individual_por_dni(df_proyectos, df_asist_edicion, req
             })
             continue
 
-        if dni not in docentes_por_dni:
-            docentes_por_dni[dni] = {
+        clave = ("DOCENTE", dni)
+        if clave not in personas_por_clave:
+            personas_por_clave[clave] = {
+                "ROL": "DOCENTE",
                 "DNI": dni,
-                "Docente": nombre,
-                "Proyectos": {etiqueta_p},
+                "Nombre": nombre,
+                "Detalle": {etiqueta_p},
                 "Escuelas": {meta["escuela"]} if meta["escuela"] else set(),
                 "caps_set": set(),
                 "feria_set": set()
             }
         else:
-            docentes_por_dni[dni]["Proyectos"].add(etiqueta_p)
+            personas_por_clave[clave]["Detalle"].add(etiqueta_p)
             if meta["escuela"]:
-                docentes_por_dni[dni]["Escuelas"].add(meta["escuela"])
+                personas_por_clave[clave]["Escuelas"].add(meta["escuela"])
 
+    # 2. Indexar Evaluadores activos con DNI cargado
+    if not df_users_all.empty and "dni" in df_users_all.columns:
+        df_ev_act = df_users_all[(df_users_all["rol"] == "evaluador") & (df_users_all["estado_cuenta"] == "Activo")]
+        for _, u_row in df_ev_act.iterrows():
+            dni_ev = limpiar_dni(u_row.get("dni", ""))
+            if not dni_ev:
+                continue
+            clave = ("EVALUADOR", dni_ev)
+            if clave not in personas_por_clave:
+                personas_por_clave[clave] = {
+                    "ROL": "EVALUADOR",
+                    "DNI": dni_ev,
+                    "Nombre": str(u_row.get("nombre_completo") or u_row.get("email", "")).strip(),
+                    "Detalle": {f"Nivel: {u_row.get('nivel_especialidad', 'N/A')}"},
+                    "Escuelas": {u_row.get("email", "")},
+                    "caps_set": set(),
+                    "feria_set": set()
+                }
+
+    # 3. Sumar asistencias válidas por (ROL, DNI)
     if not asist_validas.empty:
         for _, a_row in asist_validas.iterrows():
+            rol_a = normalizar_rol_asistencia(a_row.get("rol_asistente", "DOCENTE")) or "DOCENTE"
             p_id = a_row.get("proyecto_id", "")
             meta = mapa_proy_meta.get(p_id, {})
             dni_asist = limpiar_dni(a_row.get("docente_dni", ""))
@@ -1199,58 +1438,58 @@ def calcular_acreditacion_individual_por_dni(df_proyectos, df_asist_edicion, req
             if not dni_asist:
                 continue
 
-            # Verificar que el DNI esté habilitado en el proyecto
-            habilitados = meta.get("dnis_habilitados", set())
-            if habilitados and dni_asist not in habilitados:
-                continue
+            if rol_a == "DOCENTE":
+                habilitados = meta.get("dnis_habilitados", set())
+                if habilitados and dni_asist not in habilitados:
+                    continue
 
             nombre_asist = str(a_row.get("docente_nombre", "")).strip()
             if not nombre_asist:
                 nombre_asist = re.sub(r'\s*-?\s*DNI:.*', '', str(a_row.get("docente", ""))).strip() or "Sin Nombre"
 
+            clave = (rol_a, dni_asist)
             etiqueta_p = meta.get("codigo_corto") or p_id
-            if dni_asist not in docentes_por_dni:
-                docentes_por_dni[dni_asist] = {
+            if clave not in personas_por_clave:
+                personas_por_clave[clave] = {
+                    "ROL": rol_a,
                     "DNI": dni_asist,
-                    "Docente": nombre_asist,
-                    "Proyectos": {etiqueta_p} if etiqueta_p else set(),
+                    "Nombre": nombre_asist,
+                    "Detalle": {etiqueta_p} if etiqueta_p else set(),
                     "Escuelas": {meta.get("escuela", "")} if meta.get("escuela") else set(),
                     "caps_set": set(),
                     "feria_set": set()
                 }
             else:
-                if etiqueta_p:
-                    docentes_por_dni[dni_asist]["Proyectos"].add(etiqueta_p)
-                if meta.get("escuela"):
-                    docentes_por_dni[dni_asist]["Escuelas"].add(meta.get("escuela"))
+                if etiqueta_p and rol_a == "DOCENTE":
+                    personas_por_clave[clave]["Detalle"].add(etiqueta_p)
+                if meta.get("escuela") and rol_a == "DOCENTE":
+                    personas_por_clave[clave]["Escuelas"].add(meta.get("escuela"))
 
             cap_txt = str(a_row.get("capacitacion", ""))
             if "Capacitación" in cap_txt:
-                docentes_por_dni[dni_asist]["caps_set"].add(cap_txt)
+                personas_por_clave[clave]["caps_set"].add(cap_txt)
             elif "Feria" in cap_txt:
-                docentes_por_dni[dni_asist]["feria_set"].add(cap_txt)
+                personas_por_clave[clave]["feria_set"].add(cap_txt)
 
-    filas_docentes = []
-    for dni, info in sorted(docentes_por_dni.items(), key=lambda x: x[1]["Docente"].lower()):
+    filas_padron = []
+    for (_, dni), info in sorted(personas_por_clave.items(), key=lambda x: (x[1]["ROL"], x[1]["Nombre"].lower())):
         c_cnt = len(info["caps_set"])
         f_cnt = len(info["feria_set"])
         acredita = "SÍ" if (c_cnt >= req_caps and f_cnt >= req_feria) else "NO"
-        filas_docentes.append({
+        filas_padron.append({
+            "ROL": info["ROL"],
             "DNI Único": info["DNI"],
-            "Docente": info["Docente"],
-            "Escuela(s)": ", ".join(sorted(e for e in info["Escuelas"] if e)),
-            "Proyectos Vinculados": ", ".join(sorted(p for p in info["Proyectos"] if p)),
+            "Nombre y Apellido": info["Nombre"],
+            "Escuela / Email": ", ".join(sorted(e for e in info["Escuelas"] if e)),
+            "Proyectos / Especialidad": ", ".join(sorted(p for p in info["Detalle"] if p)),
             "Capacitaciones": f"{c_cnt}/{req_caps}",
             "Instancias Feria": f"{f_cnt}/{req_feria}",
             "Acredita Puntaje": acredita
         })
 
-    return pd.DataFrame(filas_docentes), pd.DataFrame(sin_dni_list)
+    return pd.DataFrame(filas_padron), pd.DataFrame(sin_dni_list)
 
 def renderizar_ficha_proyecto_integrada(p, rol_usuario):
-    """
-    Ficha visual segura e integrada con minimización estricta de datos personales por rol.
-    """
     cod_safe = html.escape(str(p.get('codigo_corto', p.get('id_doc', ''))))
     niv_safe = html.escape(str(p.get('nivel_agrupado', 'N/A')))
     mod_safe = html.escape(str(p.get('modalidad', 'Común / Sin Especificar')))
@@ -1325,7 +1564,6 @@ def renderizar_ficha_proyecto_integrada(p, rol_usuario):
                 if len(auts) > 1:
                     st.markdown(f"**DNIs Co-docentes Habilitados:** {', '.join(auts)}")
             elif rol_usuario == "referente":
-                # DNI enmascarado y sin correo personal en la ficha general
                 st.markdown(f"**DNI Docente (verificación):** `{enmascarar_dni(p.get('docente_dni', ''))}`")
 
             if rol_usuario in ["admin", "evaluador"]:
@@ -1361,125 +1599,191 @@ def renderizar_ficha_proyecto_integrada(p, rol_usuario):
             else:
                 st.info("Este proyecto aún no tiene devolución pedagógica registrada.")
 
-def renderizar_panel_asistencia(df_proyectos, anio_edicion_actual, user_email, rol_usuario):
+def renderizar_panel_asistencia(df_proyectos, df_users_all, anio_edicion_actual, user_email, rol_usuario):
     """
-    Panel compartido por Admin y Referente para registrar, editar y corregir asistencias.
+    Panel compartido por Admin y Referente para:
+    1) Registrar asistencia puntual y corregir/eliminar registros.
+    2) Importar planilla Excel/CSV de backup con columnas: ROL, NOMBRE APELLIDO, DNI e INSTANCIA.
     """
-    opciones_busqueda = []
-    mapa_proyectos = {}
-    for idx, p in df_proyectos.iterrows():
-        cod_c = str(p.get("codigo_corto", p.get("id_doc", "")))
-        p_tit = str(p.get("titulo", "Sin Título"))
-        p_doc = str(p.get("docente_cargo", "")) if str(p.get("docente_cargo", "")).strip() else "Docente Inscripto"
-        p_dni_disp = str(p.get("docente_dni", "")) if rol_usuario == "admin" else enmascarar_dni(p.get("docente_dni", ""))
-        
-        label = f"{cod_c} | {p_tit[:40]}... | Docente: {p_doc} (DNI: {p_dni_disp})"
-        opciones_busqueda.append(label)
-        mapa_proyectos[label] = p
-        
-    seleccion_label = st.selectbox(
-        f"Buscar Proyecto ({anio_edicion_actual}) por Código, Nombre o Docente:",
-        options=opciones_busqueda,
-        key=f"sel_proy_asist_{rol_usuario}"
-    )
-    proyecto_sel = mapa_proyectos[seleccion_label]
-    
-    st.divider()
-    col_regist, col_hist = st.columns([1, 1.25])
-    
-    with col_regist:
-        st.markdown("##### 🎟️ Registrar Asistencia")
-        doc_nombre_default = str(proyecto_sel.get('docente_cargo') or "").strip()
-        doc_dni_default = limpiar_dni(proyecto_sel.get('docente_dni', ''))
-        st.write(f"**Proyecto:** `{proyecto_sel.get('codigo_corto')}` - {proyecto_sel.get('titulo')}")
-        st.write(f"**Docente Titular:** {doc_nombre_default or 'No informado'}")
-        
-        c_doc1, c_doc2 = st.columns([1.4, 1])
-        with c_doc1:
-            docente_asistente_nom = st.text_input("Nombre del Docente Asistente", value=doc_nombre_default, key=f"nom_as_{rol_usuario}")
-        with c_doc2:
-            docente_asistente_dni = st.text_input(
-                "DNI del Docente (sin puntos)",
-                value=doc_dni_default if rol_usuario == "admin" else "",
-                placeholder="Ingresar DNI para validar",
-                key=f"dni_as_{rol_usuario}"
-            )
+    tab_puntual, tab_backup = st.tabs([
+        "🎟️ Carga Puntual y Corrección",
+        "📤 Carga Masiva / Backup (Excel o CSV)"
+    ])
 
-        cap_nom = st.selectbox("Instancia de Asistencia", [
-            "Capacitación 1 - General", 
-            "Capacitación 2 - Metodología", 
-            "Feria de Ciencias - Instancia Exposición / Stand 1",
-            "Feria de Ciencias - Instancia Exposición / Stand 2"
-        ], key=f"cap_as_{rol_usuario}")
-        pres = st.checkbox("Presente", value=True, key=f"pres_as_{rol_usuario}")
+    df_asist_all = obtener_asistencias_cached()
+    df_asist_edicion = df_asist_all[df_asist_all["anio_edicion"] == anio_edicion_actual] if not df_asist_all.empty else pd.DataFrame()
+
+    with tab_puntual:
+        opciones_busqueda = []
+        mapa_proyectos = {}
+        for idx, p in df_proyectos.iterrows():
+            cod_c = str(p.get("codigo_corto", p.get("id_doc", "")))
+            p_tit = str(p.get("titulo", "Sin Título"))
+            p_doc = str(p.get("docente_cargo", "")) if str(p.get("docente_cargo", "")).strip() else "Docente Inscripto"
+            p_dni_disp = str(p.get("docente_dni", "")) if rol_usuario == "admin" else enmascarar_dni(p.get("docente_dni", ""))
+            
+            label = f"{cod_c} | {p_tit[:40]}... | Docente: {p_doc} (DNI: {p_dni_disp})"
+            opciones_busqueda.append(label)
+            mapa_proyectos[label] = p
+            
+        seleccion_label = st.selectbox(
+            f"Buscar Proyecto ({anio_edicion_actual}) por Código, Nombre o Docente:",
+            options=opciones_busqueda,
+            key=f"sel_proy_asist_{rol_usuario}"
+        )
+        proyecto_sel = mapa_proyectos[seleccion_label]
         
-        if st.button("Guardar Registro de Asistencia", type="primary", key=f"btn_save_as_{rol_usuario}"):
-            if docente_asistente_nom.strip() and limpiar_dni(docente_asistente_dni):
-                ok_as, msg_as = guardar_asistencia(
-                    proyecto_sel,
-                    docente_asistente_nom,
-                    docente_asistente_dni,
-                    cap_nom,
-                    pres,
-                    anio_edicion_actual,
-                    user_email
+        st.divider()
+        col_regist, col_hist = st.columns([1, 1.25])
+        
+        with col_regist:
+            st.markdown("##### 🎟️ Registrar Asistencia")
+            doc_nombre_default = str(proyecto_sel.get('docente_cargo') or "").strip()
+            doc_dni_default = limpiar_dni(proyecto_sel.get('docente_dni', ''))
+            st.write(f"**Proyecto:** `{proyecto_sel.get('codigo_corto')}` - {proyecto_sel.get('titulo')}")
+            st.write(f"**Docente Titular:** {doc_nombre_default or 'No informado'}")
+            
+            c_doc1, c_doc2 = st.columns([1.4, 1])
+            with c_doc1:
+                docente_asistente_nom = st.text_input("Nombre y Apellido", value=doc_nombre_default, key=f"nom_as_{rol_usuario}")
+            with c_doc2:
+                docente_asistente_dni = st.text_input(
+                    "DNI (sin puntos)",
+                    value=doc_dni_default if rol_usuario == "admin" else "",
+                    placeholder="Ingresar DNI",
+                    key=f"dni_as_{rol_usuario}"
                 )
-                if ok_as:
-                    st.toast(f"✅ {msg_as}", icon="💾")
-                    st.rerun()
-                else:
-                    st.warning(msg_as)
-            else:
-                st.warning("Ingresá tanto el nombre completo como un DNI numérico válido (7 a 9 dígitos).")
 
-        # Solo el Admin puede autorizar un co-docente adicional en el proyecto
-        if rol_usuario == "admin":
-            with st.expander("➕ Habilitar Co-Docente Autorizado en este Proyecto"):
-                nuevo_codoc_dni = st.text_input("DNI del co-docente a autorizar:", key=f"codoc_{proyecto_sel.get('id_doc')}")
-                if st.button("Autorizar DNI en Proyecto", key=f"btn_codoc_{proyecto_sel.get('id_doc')}"):
-                    ok_cd, msg_cd = autorizar_docente_en_proyecto(proyecto_sel.get('id_doc'), nuevo_codoc_dni, user_email, anio_edicion_actual)
-                    if ok_cd:
-                        st.toast(f"✅ {msg_cd}", icon="🪪")
+            cap_nom = st.selectbox(
+                "Instancia de Asistencia",
+                INSTANCIAS_ASISTENCIA_OFICIALES,
+                key=f"cap_as_{rol_usuario}"
+            )
+            pres = st.checkbox("Presente", value=True, key=f"pres_as_{rol_usuario}")
+            
+            if st.button("Guardar Registro de Asistencia", type="primary", key=f"btn_save_as_{rol_usuario}"):
+                if docente_asistente_nom.strip() and limpiar_dni(docente_asistente_dni):
+                    ok_as, msg_as = guardar_asistencia(
+                        proyecto_sel,
+                        docente_asistente_nom,
+                        docente_asistente_dni,
+                        cap_nom,
+                        pres,
+                        anio_edicion_actual,
+                        user_email,
+                        rol_asistente="DOCENTE"
+                    )
+                    if ok_as:
+                        st.toast(f"✅ {msg_as}", icon="💾")
                         st.rerun()
                     else:
-                        st.warning(msg_cd)
+                        st.warning(msg_as)
+                else:
+                    st.warning("Ingresá tanto el nombre y apellido como un DNI numérico válido (7 a 9 dígitos).")
 
-    with col_hist:
-        st.markdown(f"##### 📋 Asistencias Registradas y Corrección (`{proyecto_sel.get('codigo_corto')}`)")
-        df_asist_all = obtener_asistencias_cached()
-        df_asist_edicion = df_asist_all[df_asist_all["anio_edicion"] == anio_edicion_actual] if not df_asist_all.empty else pd.DataFrame()
-        
-        if not df_asist_edicion.empty and "proyecto_id" in df_asist_edicion.columns:
-            asist_proy = df_asist_edicion[df_asist_edicion["proyecto_id"] == proyecto_sel.get('id_doc')]
-            if not asist_proy.empty:
-                for _, row_a in asist_proy.iterrows():
-                    id_a = row_a.get("id_asist", "")
-                    dni_show = row_a.get("docente_dni", "") if rol_usuario == "admin" else enmascarar_dni(row_a.get("docente_dni", ""))
-                    nom_show = row_a.get("docente_nombre") or row_a.get("docente", "")
-                    est_actual = bool(row_a.get("presente", True))
-                    badge_p = "✅ Presente" if est_actual else "❌ Ausente"
+            if rol_usuario == "admin":
+                with st.expander("➕ Habilitar Co-Docente Autorizado en este Proyecto"):
+                    nuevo_codoc_dni = st.text_input("DNI del co-docente a autorizar:", key=f"codoc_{proyecto_sel.get('id_doc')}")
+                    if st.button("Autorizar DNI en Proyecto", key=f"btn_codoc_{proyecto_sel.get('id_doc')}"):
+                        ok_cd, msg_cd = autorizar_docente_en_proyecto(proyecto_sel.get('id_doc'), nuevo_codoc_dni, user_email, anio_edicion_actual)
+                        if ok_cd:
+                            st.toast(f"✅ {msg_cd}", icon="🪪")
+                            st.rerun()
+                        else:
+                            st.warning(msg_cd)
 
-                    with st.container(border=True):
-                        c_ed1, c_ed2, c_ed3 = st.columns([2.2, 1.1, 0.9])
-                        with c_ed1:
-                            st.markdown(f"**{row_a.get('capacitacion')}**")
-                            st.caption(f"{nom_show} | DNI: `{dni_show}` — Estado: **{badge_p}**")
-                        with c_ed2:
-                            nuevo_p = st.checkbox("Presente", value=est_actual, key=f"chk_ed_{rol_usuario}_{id_a}")
-                            if nuevo_p != est_actual:
-                                if st.button("Guardar", key=f"sv_ed_{rol_usuario}_{id_a}"):
-                                    actualizar_registro_asistencia(id_a, nuevo_p, user_email, anio_edicion_actual)
-                                    st.toast("✅ Asistencia corregida", icon="✏️")
+        with col_hist:
+            st.markdown(f"##### 📋 Asistencias Registradas y Corrección (`{proyecto_sel.get('codigo_corto')}`)")
+            if not df_asist_edicion.empty and "proyecto_id" in df_asist_edicion.columns:
+                asist_proy = df_asist_edicion[df_asist_edicion["proyecto_id"] == proyecto_sel.get('id_doc')]
+                if not asist_proy.empty:
+                    for _, row_a in asist_proy.iterrows():
+                        id_a = row_a.get("id_asist", "")
+                        dni_show = row_a.get("docente_dni", "") if rol_usuario == "admin" else enmascarar_dni(row_a.get("docente_dni", ""))
+                        nom_show = row_a.get("docente_nombre") or row_a.get("docente", "")
+                        est_actual = bool(row_a.get("presente", True))
+                        badge_p = "✅ Presente" if est_actual else "❌ Ausente"
+
+                        with st.container(border=True):
+                            c_ed1, c_ed2, c_ed3 = st.columns([2.2, 1.1, 0.9])
+                            with c_ed1:
+                                st.markdown(f"**{row_a.get('capacitacion')}**")
+                                st.caption(f"{nom_show} | DNI: `{dni_show}` — Estado: **{badge_p}**")
+                            with c_ed2:
+                                nuevo_p = st.checkbox("Presente", value=est_actual, key=f"chk_ed_{rol_usuario}_{id_a}")
+                                if nuevo_p != est_actual:
+                                    if st.button("Guardar", key=f"sv_ed_{rol_usuario}_{id_a}"):
+                                        actualizar_registro_asistencia(id_a, nuevo_p, user_email, anio_edicion_actual)
+                                        st.toast("✅ Asistencia corregida", icon="✏️")
+                                        st.rerun()
+                            with c_ed3:
+                                if st.button("🗑️ Borrar", key=f"del_ed_{rol_usuario}_{id_a}"):
+                                    eliminar_registro_asistencia(id_a, user_email, anio_edicion_actual)
+                                    st.toast("🗑️ Registro eliminado", icon="🧹")
                                     st.rerun()
-                        with c_ed3:
-                            if st.button("🗑️ Borrar", key=f"del_ed_{rol_usuario}_{id_a}"):
-                                eliminar_registro_asistencia(id_a, user_email, anio_edicion_actual)
-                                st.toast("🗑️ Registro eliminado", icon="🧹")
-                                st.rerun()
+                else:
+                    st.info("Sin registros de asistencia acumulados para este proyecto.")
             else:
-                st.info("Sin registros de asistencia acumulados para este proyecto.")
-        else:
-            st.info("Sin registros de asistencia en esta edición aún.")
+                st.info("Sin registros de asistencia en esta edición aún.")
+
+    with tab_backup:
+        st.markdown(f"##### 📤 Importación Masiva / Backup de Asistencias ({anio_edicion_actual})")
+        st.caption(
+            "Subí el Excel o CSV de backup con exactamente estas 4 columnas: "
+            "**`ROL`** (`DOCENTE` o `EVALUADOR`), **`NOMBRE APELLIDO`**, **`DNI`** e **`INSTANCIA`**. "
+            "El sistema cruza automáticamente cada DNI con su proyecto o legajo de evaluador."
+        )
+
+        col_tpl1, col_tpl2 = st.columns([1.4, 2])
+        with col_tpl1:
+            st.download_button(
+                label="📥 Descargar Planilla Modelo (.xlsx)",
+                data=generar_plantilla_backup_asistencia(),
+                file_name=f"Plantilla_Backup_Asistencia_{anio_edicion_actual}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key=f"dl_tpl_asist_{rol_usuario}"
+            )
+        with col_tpl2:
+            st.markdown(
+                "**Columnas del archivo:** `ROL` | `NOMBRE APELLIDO` | `DNI` | `INSTANCIA`"
+            )
+
+        archivo_asist_backup = st.file_uploader(
+            "Seleccionar archivo Excel (.xlsx) o CSV (.csv) de Asistencia",
+            type=["csv", "xlsx"],
+            key=f"up_asist_backup_{rol_usuario}"
+        )
+
+        if archivo_asist_backup is not None:
+            try:
+                df_bkp_raw = pd.read_csv(archivo_asist_backup) if archivo_asist_backup.name.endswith(".csv") else pd.read_excel(archivo_asist_backup)
+                esquema_ok, cols_faltantes, regs_validos, df_prev_asist = preparar_asistencia_masiva_csv(
+                    df_bkp_raw, df_proyectos, df_users_all, df_asist_edicion, anio_edicion_actual
+                )
+
+                if not esquema_ok:
+                    st.error(f"❌ Faltan columnas obligatorias en el archivo: **{', '.join(cols_faltantes)}**.")
+                else:
+                    validos_cnt = len(regs_validos)
+                    omitidos_cnt = len(df_prev_asist) - validos_cnt
+                    st.info(
+                        f"📋 **Resultado de validación:** ✅ **{validos_cnt}** registros listos para importar | "
+                        f"⚠️ **{omitidos_cnt}** filas omitidas (duplicados, DNI no hallado o instancia inválida)."
+                    )
+                    st.dataframe(df_prev_asist, use_container_width=True, hide_index=True)
+
+                    if validos_cnt > 0:
+                        if st.button(
+                            f"🚀 Importar {validos_cnt} Asistencias Válidas ({anio_edicion_actual})",
+                            type="primary",
+                            key=f"btn_exec_bkp_asist_{rol_usuario}"
+                        ):
+                            with st.spinner("Guardando registros de asistencia en lotes..."):
+                                cargados = ejecutar_importacion_asistencia_masiva(regs_validos, user_email, anio_edicion_actual)
+                                st.toast(f"✅ Se importaron {cargados} asistencias correctamente.", icon="🎉")
+                                st.rerun()
+            except Exception as e:
+                st.error(f"Error al leer el archivo de asistencia: {e}")
 
 # ---------------------------------------------------------
 # 3. AUTENTICACIÓN CON CONTROL DE INTENTOS Y AUTORREGISTRO
@@ -1544,19 +1848,20 @@ if not st.session_state["logged_in"]:
     else:
         st.sidebar.subheader("➕ Solicitud de Registro")
         reg_nombre = st.sidebar.text_input("Nombre y Apellido")
+        reg_dni = st.sidebar.text_input("DNI (sin puntos)")
         reg_email = st.sidebar.text_input("Correo electrónico")
         reg_escuela = st.sidebar.text_input("Escuela / Institución donde trabaja (para evitar conflictos de interés)")
         reg_pass = st.sidebar.text_input("Contraseña deseada (mín. 8 caracteres, letras y números)", type="password")
         
         if st.sidebar.button("Enviar Registro"):
-            if reg_email and reg_pass and reg_nombre:
-                exito, msg = autorregistro_usuario(reg_email, reg_pass, reg_nombre, reg_escuela)
+            if reg_email and reg_pass and reg_nombre and reg_dni:
+                exito, msg = autorregistro_usuario(reg_email, reg_pass, reg_nombre, reg_dni, reg_escuela)
                 if exito:
                     st.sidebar.success(msg)
                 else:
                     st.sidebar.error(msg)
             else:
-                st.sidebar.warning("Complete nombre, correo y contraseña.")
+                st.sidebar.warning("Complete nombre, DNI, correo y contraseña.")
                 
     st.info("Por favor, ingrese sus credenciales para acceder al sistema.")
     st.stop()
@@ -1674,7 +1979,7 @@ if rol == "admin":
         "📤 Cargar Proyectos / Evaluaciones", 
         "📌 Fichas de Proyectos", 
         "🚨 Alertas y Cuidados (Estudiantes)",
-        "🎟️ Asistencia y Acreditación Docente", 
+        "🎟️ Asistencia y Acreditación", 
         "👥 Asignación y Duplas", 
         "📊 Reportes Personalizados",
         "🏅 Ficha Evaluadores & Historial",
@@ -1925,26 +2230,26 @@ if rol == "admin":
 
     # --- TAB 3: ASISTENCIA Y ACREDITACIÓN INDIVIDUAL POR DNI (ADMIN) ---
     with tabs[3]:
-        st.subheader(f"Registro de Asistencia, Correcciones y Acreditación Docente ({anio_edicion_actual})")
-        st.caption("El puntaje se acredita de forma estrictamente individual por DNI único y solo para docentes titulares o co-docentes habilitados en cada proyecto.")
+        st.subheader(f"Registro de Asistencia, Backup y Acreditación ({anio_edicion_actual})")
+        st.caption("El puntaje se acredita de forma estrictamente individual por DNI único para Docentes y Evaluadores.")
         config_edicion = obtener_config_edicion(anio_edicion_actual)
 
         if not df_proyectos.empty:
-            renderizar_panel_asistencia(df_proyectos, anio_edicion_actual, user_email, rol_usuario="admin")
+            renderizar_panel_asistencia(df_proyectos, df_users_all, anio_edicion_actual, user_email, rol_usuario="admin")
 
             st.divider()
-            st.markdown(f"##### 📜 Parámetros de Acreditación Docente ({anio_edicion_actual})")
+            st.markdown(f"##### 📜 Parámetros de Acreditación ({anio_edicion_actual})")
             c_req1, c_req2, c_req3 = st.columns([1, 1, 1.2])
             with c_req1:
                 req_capacitaciones = st.number_input(
-                    "Capacitaciones obligatorias por docente",
+                    "Capacitaciones obligatorias",
                     min_value=0,
                     max_value=5,
                     value=config_edicion["req_capacitaciones"]
                 )
             with c_req2:
                 req_instancias_feria = st.number_input(
-                    "Instancias de Feria requeridas por docente",
+                    "Instancias de Feria requeridas",
                     min_value=0,
                     max_value=5,
                     value=config_edicion["req_instancias_feria"]
@@ -1958,13 +2263,13 @@ if rol == "admin":
                     st.rerun()
 
             st.divider()
-            st.markdown("##### 🏅 Padrón Oficial de Acreditación Individual por Docente (DNI Único)")
+            st.markdown("##### 🏅 Padrón Oficial de Acreditación Individual por DNI Único")
             
             df_asist_all = obtener_asistencias_cached()
             df_asist_edicion = df_asist_all[df_asist_all["anio_edicion"] == anio_edicion_actual] if not df_asist_all.empty else pd.DataFrame()
             
-            df_cert_docentes, df_sin_dni = calcular_acreditacion_individual_por_dni(
-                df_proyectos, df_asist_edicion, req_capacitaciones, req_instancias_feria
+            df_cert_padron, df_sin_dni = calcular_acreditacion_individual_por_dni(
+                df_proyectos, df_users_all, df_asist_edicion, req_capacitaciones, req_instancias_feria
             )
 
             if not df_sin_dni.empty:
@@ -1972,13 +2277,24 @@ if rol == "admin":
                 with st.expander("Ver proyectos sin DNI válido de docente"):
                     st.dataframe(df_sin_dni, use_container_width=True, hide_index=True)
 
-            if not df_cert_docentes.empty:
-                filtro_acred = st.radio(
-                    "Filtrar padrón:",
-                    ["Todos los docentes", "Solo Acreditan (SÍ)", "No Acreditan aún (NO)"],
-                    horizontal=True
-                )
-                df_cert_view = df_cert_docentes.copy()
+            if not df_cert_padron.empty:
+                c_pf1, c_pf2 = st.columns(2)
+                with c_pf1:
+                    filtro_rol_padron = st.radio(
+                        "Filtrar por Rol:",
+                        ["Todos", "DOCENTE", "EVALUADOR"],
+                        horizontal=True
+                    )
+                with c_pf2:
+                    filtro_acred = st.radio(
+                        "Filtrar por Estado:",
+                        ["Todos", "Solo Acreditan (SÍ)", "No Acreditan aún (NO)"],
+                        horizontal=True
+                    )
+
+                df_cert_view = df_cert_padron.copy()
+                if filtro_rol_padron != "Todos":
+                    df_cert_view = df_cert_view[df_cert_view["ROL"] == filtro_rol_padron]
                 if filtro_acred == "Solo Acreditan (SÍ)":
                     df_cert_view = df_cert_view[df_cert_view["Acredita Puntaje"] == "SÍ"]
                 elif filtro_acred == "No Acreditan aún (NO)":
@@ -1988,18 +2304,19 @@ if rol == "admin":
 
                 output_cert = io.BytesIO()
                 with pd.ExcelWriter(output_cert, engine='xlsxwriter') as writer_c:
-                    df_cert_docentes.to_excel(writer_c, sheet_name='Acreditacion_Docentes_DNI', index=False)
+                    df_cert_padron[df_cert_padron["ROL"] == "DOCENTE"].to_excel(writer_c, sheet_name='Acreditacion_Docentes', index=False)
+                    df_cert_padron[df_cert_padron["ROL"] == "EVALUADOR"].to_excel(writer_c, sheet_name='Acreditacion_Evaluadores', index=False)
                     if not df_sin_dni.empty:
                         df_sin_dni.to_excel(writer_c, sheet_name='Pendientes_DNI', index=False)
                     
                 st.download_button(
-                    label=f"📥 Descargar Padrón Oficial de Acreditación por DNI ({anio_edicion_actual}).xlsx",
+                    label=f"📥 Descargar Padrón Oficial de Acreditación ({anio_edicion_actual}).xlsx",
                     data=output_cert.getvalue(),
-                    file_name=f"Padron_Acreditacion_Docentes_{anio_edicion_actual}.xlsx",
+                    file_name=f"Padron_Acreditacion_{anio_edicion_actual}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                 )
             else:
-                st.info("No hay docentes con DNI registrados para calcular acreditación aún.")
+                st.info("No hay personas con DNI registrados para calcular acreditación aún.")
 
     # --- TAB 4: ASIGNACIÓN Y DUPLAS (ADMIN) ---
     with tabs[4]:
@@ -2143,7 +2460,7 @@ if rol == "admin":
 
     # --- TAB 6: FICHA DE EVALUADORES (ADMIN) ---
     with tabs[6]:
-        st.subheader("🏅 Ficha de Desempeño, Días, Conflictos de Interés y CV")
+        st.subheader("🏅 Ficha de Desempeño, DNI, Días, Conflictos de Interés y CV")
         if not df_users_all.empty:
             df_evals = df_users_all[df_users_all["rol"] == "evaluador"]
             if not df_evals.empty:
@@ -2156,6 +2473,7 @@ if rol == "admin":
                         eval_done = len(proys_ev[proys_ev["estado_evaluacion"] == "Evaluado"]) if (tot_ev > 0 and "estado_evaluacion" in proys_ev.columns) else 0
                         resumen_evals.append({
                             "Evaluador": ev_row.get("nombre_completo", em),
+                            "DNI": ev_row.get("dni") or "⚠️ Sin DNI",
                             "Email": em,
                             "Especialidad": ev_row.get("nivel_especialidad", "N/A"),
                             "Días": ", ".join(ev_row.get("dias_disponibles", [])) if isinstance(ev_row.get("dias_disponibles"), list) else "",
@@ -2176,6 +2494,7 @@ if rol == "admin":
                 col_info1, col_info2, col_info3 = st.columns(3)
                 with col_info1:
                     st.write(f"**Email:** {eval_sel_email}")
+                    st.write(f"**DNI:** `{eval_data.get('dni') or 'No cargado'}`")
                     st.write(f"**Estado:** `{eval_data.get('estado_cuenta', 'Activo')}`")
                     cv_seguro = validar_url_segura(eval_data.get('cv_url', ''))
                     if cv_seguro:
@@ -2198,8 +2517,14 @@ if rol == "admin":
                         st.toast(f"✅ Se quitó al evaluador de {cant_desasig} proyectos", icon="🧹")
                         st.rerun()
 
-                st.markdown("#### ✏️ Días Disponibles y Conflictos de Interés")
-                c_leg1, c_leg2 = st.columns(2)
+                st.markdown("#### ✏️ Editar DNI, Días Disponibles y Conflictos de Interés")
+                c_leg0, c_leg1, c_leg2 = st.columns([0.8, 1.1, 1.3])
+                with c_leg0:
+                    dni_editado = st.text_input(
+                        "DNI del Evaluador:",
+                        value=eval_data.get("dni", ""),
+                        key=f"edit_dni_{eval_id}"
+                    )
                 with c_leg1:
                     dias_editados = st.multiselect(
                         "Días de disponibilidad:",
@@ -2218,9 +2543,12 @@ if rol == "admin":
                 
                 if st.button("Actualizar Legajo del Evaluador", key=f"btn_save_dias_{eval_id}"):
                     lista_conf = [x.strip() for x in conflictos_editados_str.split(",") if x.strip()]
-                    actualizar_legajo_evaluador(eval_id, dias_editados, lista_conf)
-                    st.toast("✅ Legajo actualizado", icon="📅")
-                    st.rerun()
+                    ok_leg, msg_leg = actualizar_legajo_evaluador(eval_id, dias_editados, lista_conf, dni_editado)
+                    if ok_leg:
+                        st.toast(f"✅ {msg_leg}", icon="📅")
+                        st.rerun()
+                    else:
+                        st.warning(msg_leg)
 
                 st.markdown("#### 📜 Historial Interanual de Proyectos Evaluados")
                 proys_evaluador = df_all_proyectos[df_all_proyectos["evaluadores_asignados"].apply(lambda x: eval_sel_email in x)] if not df_all_proyectos.empty else pd.DataFrame()
@@ -2255,7 +2583,7 @@ if rol == "admin":
             st.markdown("##### ⏳ Solicitudes Pendientes de Aprobación")
             if not pendientes.empty:
                 for idx, u in pendientes.iterrows():
-                    with st.expander(f"👤 Solicitud: {u.get('nombre_completo', 'Sin Nombre')} ({u.get('email')})"):
+                    with st.expander(f"👤 Solicitud: {u.get('nombre_completo', 'Sin Nombre')} | DNI: {u.get('dni') or 'N/A'} ({u.get('email')})"):
                         if u.get("conflictos_interes"):
                             st.caption(f"Institución declarada al registrarse: **{', '.join(u.get('conflictos_interes'))}**")
                         col_p1, col_p2, col_p3 = st.columns(3)
@@ -2275,7 +2603,7 @@ if rol == "admin":
             
             st.divider()
             st.markdown("##### 📋 Todos los Usuarios Registrados")
-            cols_u = [c for c in ["id_doc", "email", "nombre_completo", "rol", "estado_cuenta", "nivel_especialidad"] if c in df_users_all.columns]
+            cols_u = [c for c in ["id_doc", "email", "nombre_completo", "dni", "rol", "estado_cuenta", "nivel_especialidad"] if c in df_users_all.columns]
             st.dataframe(df_users_all[cols_u], use_container_width=True, hide_index=True)
 
             st.divider()
@@ -2314,10 +2642,11 @@ elif rol == "referente":
     st.title(f"📋 Feria de Ciencias ({anio_edicion_actual}) - Portal Referente")
     df_all_proyectos = obtener_proyectos_cached()
     df_proyectos = df_all_proyectos[df_all_proyectos["anio_edicion"] == anio_edicion_actual] if not df_all_proyectos.empty else pd.DataFrame()
+    df_users_all = obtener_usuarios_cached()
 
     tab_ref_proys, tab_ref_asist = st.tabs([
         "📌 Proyectos Inscriptos",
-        "🎟️ Carga y Corrección de Asistencia"
+        "🎟️ Carga, Backup y Corrección de Asistencia"
     ])
 
     with tab_ref_proys:
@@ -2359,9 +2688,9 @@ elif rol == "referente":
             st.info(f"No hay proyectos cargados para la edición {anio_edicion_actual}.")
 
     with tab_ref_asist:
-        st.subheader(f"Registro y Corrección de Asistencia ({anio_edicion_actual})")
+        st.subheader(f"Registro, Backup y Corrección de Asistencia ({anio_edicion_actual})")
         if not df_proyectos.empty:
-            renderizar_panel_asistencia(df_proyectos, anio_edicion_actual, user_email, rol_usuario="referente")
+            renderizar_panel_asistencia(df_proyectos, df_users_all, anio_edicion_actual, user_email, rol_usuario="referente")
         else:
             st.info(f"No hay proyectos cargados para la edición {anio_edicion_actual}.")
 
