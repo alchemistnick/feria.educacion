@@ -831,12 +831,15 @@ def generar_plantilla_backup_asistencia() -> bytes:
             "INSTANCIA": INSTANCIAS_ASISTENCIA_OFICIALES[2]
         }
     ])
+    roles_validos = ["DOCENTE", "EVALUADOR"]
+    max_len = max(len(roles_validos), len(INSTANCIAS_ASISTENCIA_OFICIALES))
+
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="xlsxwriter") as writer:
         df_modelo.to_excel(writer, sheet_name="Backup_Asistencia", index=False)
         pd.DataFrame({
-            "Roles_Validos": ["DOCENTE", "EVALUADOR"],
-            "Instancias_Validas": INSTANCIAS_ASISTENCIA_OFICIALES + ["", ""]
+            "Roles_Validos": roles_validos + [""] * (max_len - len(roles_validos)),
+            "Instancias_Validas": INSTANCIAS_ASISTENCIA_OFICIALES + [""] * (max_len - len(INSTANCIAS_ASISTENCIA_OFICIALES))
         }).to_excel(writer, sheet_name="Valores_Permitidos", index=False)
     return buf.getvalue()
 
